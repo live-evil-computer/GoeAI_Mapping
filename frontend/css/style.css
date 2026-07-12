@@ -7,6 +7,7 @@ html, body {
     overflow: hidden;
     font-family: 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif;
     color: #1a1a2e;
+    font-size: 14px;
 }
 
 /* ==================== 地图全屏 ==================== */
@@ -18,183 +19,257 @@ html, body {
     background: #0a0a1a;
 }
 
-/* ==================== 顶部导航栏 (浮动) ==================== */
+/* ==================== 顶部导航栏 (GEE 风格深色横栏) ==================== */
 .top-bar {
     position: absolute;
-    top: 12px; left: 12px; right: 12px;
-    height: 56px;
+    top: 0; left: 0; right: 0;
+    height: 48px;
     display: flex;
-    justify-content: space-between;
     align-items: center;
-    padding: 0 20px;
-    background: rgba(15, 25, 40, 0.92);
-    backdrop-filter: blur(12px);
-    border-radius: 14px;
-    box-shadow: 0 4px 24px rgba(0,0,0,0.35);
+    justify-content: space-between;
+    padding: 0 12px;
+    background: #1a2332;
+    border-bottom: 1px solid #2c3e50;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.3);
     z-index: 1000;
 }
 
 .top-bar-left {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
+    flex-shrink: 0;
 }
 
-.logo-icon { font-size: 26px; }
+.top-bar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+}
+
+.icon-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    color: #ecf0f1;
+    padding: 6px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    transition: all 0.15s;
+    height: 32px;
+}
+
+.icon-btn:hover {
+    background: rgba(255,255,255,0.1);
+    border-color: rgba(255,255,255,0.15);
+}
+
+.logo-icon { font-size: 22px; }
 
 .title-block h1 {
-    font-size: 17px;
+    font-size: 14px;
     font-weight: 700;
     color: #fff;
-    letter-spacing: 0.3px;
+    line-height: 1.2;
 }
 
 .title-block p {
-    font-size: 11px;
-    color: rgba(255,255,255,0.6);
-    margin-top: 1px;
+    font-size: 10px;
+    color: rgba(255,255,255,0.55);
+    line-height: 1.2;
 }
 
-.status-badge {
-    padding: 5px 14px;
-    border-radius: 20px;
-    font-size: 12px;
-    font-weight: 600;
-    color: #fff;
-}
-
-.status-ready   { background: rgba(76,175,80,0.3); border: 1px solid rgba(76,175,80,0.5); }
-.status-working { background: rgba(255,152,0,0.3); border: 1px solid rgba(255,152,0,0.5); }
-.status-error   { background: rgba(244,67,54,0.3); border: 1px solid rgba(244,67,54,0.5); }
-.status-success { background: rgba(76,175,80,0.4); border: 1px solid rgba(76,175,80,0.6); }
-
-/* ==================== 左侧浮动面板 ==================== */
-.side-panel {
-    position: absolute;
-    top: 80px; left: 12px;
-    width: 340px;
-    max-height: calc(100vh - 120px);
-    background: rgba(255,255,255,0.96);
-    backdrop-filter: blur(12px);
-    border-radius: 14px;
-    box-shadow: 0 4px 24px rgba(0,0,0,0.2);
-    z-index: 999;
+/* 搜索框 */
+.search-box {
+    flex: 1;
+    max-width: 460px;
+    margin: 0 24px;
     display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    transition: transform 0.3s ease;
-}
-
-.side-panel.collapsed {
-    transform: translateX(-320px);
-}
-
-/* 面板头 */
-.panel-header {
-    display: flex;
-    justify-content: space-between;
     align-items: center;
-    padding: 14px 18px;
-    cursor: pointer;
-    background: linear-gradient(135deg, #1a472a, #2e7d32);
-    color: #fff;
-    flex-shrink: 0;
+    background: rgba(255,255,255,0.95);
+    border-radius: 6px;
+    height: 30px;
+    padding: 0 8px;
+    border: 1px solid rgba(255,255,255,0.2);
 }
 
-.panel-header-title {
-    font-size: 14px;
-    font-weight: 700;
-    letter-spacing: 0.3px;
+.search-icon {
+    color: #888;
+    font-size: 13px;
+    margin-right: 6px;
 }
 
-.panel-toggle-icon {
-    font-size: 12px;
-    transition: transform 0.3s;
-}
-
-.side-panel.collapsed .panel-toggle-icon {
-    transform: rotate(180deg);
-}
-
-/* 面板内容 */
-.panel-body {
-    overflow-y: auto;
+.search-box input {
     flex: 1;
-}
-
-.panel-body::-webkit-scrollbar { width: 5px; }
-.panel-body::-webkit-scrollbar-track { background: transparent; }
-.panel-body::-webkit-scrollbar-thumb { background: #ccc; border-radius: 3px; }
-
-/* ==================== Tab ==================== */
-.tab-bar {
-    display: flex;
-    border-bottom: 1px solid #eee;
-    flex-shrink: 0;
-}
-
-.tab-btn {
-    flex: 1;
-    padding: 10px 4px;
     border: none;
     background: transparent;
+    outline: none;
     font-size: 12px;
-    font-weight: 600;
-    color: #888;
-    cursor: pointer;
-    transition: all 0.2s;
-    border-bottom: 2px solid transparent;
-}
-
-.tab-btn:hover { color: #333; background: #f9f9f9; }
-
-.tab-btn.active {
-    color: #1a472a;
-    border-bottom-color: #2e7d32;
-}
-
-.tab-content { display: none; padding: 16px; }
-.tab-content.active { display: block; }
-
-/* ==================== Section ==================== */
-.section {
-    margin-bottom: 16px;
-}
-
-.section:last-child { margin-bottom: 0; }
-
-.section h3 {
-    font-size: 13px;
-    font-weight: 700;
     color: #1a1a2e;
-    margin-bottom: 8px;
+    height: 100%;
 }
 
-.section-desc {
+.search-box button {
+    background: transparent;
+    border: none;
+    color: #2e7d32;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+    padding: 0 4px;
+}
+
+.search-box button:hover { color: #1b5e20; }
+
+/* 状态徽章 */
+.status-badge {
+    padding: 4px 10px;
+    border-radius: 16px;
     font-size: 11px;
-    color: #999;
+    font-weight: 600;
+    color: #fff;
+    white-space: nowrap;
+}
+
+.status-ready   { background: rgba(76,175,80,0.25); border: 1px solid rgba(76,175,80,0.5); }
+.status-working { background: rgba(255,152,0,0.25); border: 1px solid rgba(255,152,0,0.5); }
+.status-error   { background: rgba(244,67,54,0.25); border: 1px solid rgba(244,67,54,0.5); }
+.status-success { background: rgba(76,175,80,0.35); border: 1px solid rgba(76,175,80,0.6); }
+
+/* ==================== 左侧面板 (操作区) ==================== */
+.left-panel {
+    position: absolute;
+    top: 56px; left: 8px;
+    width: 320px;
+    max-height: calc(100vh - 100px);
+    background: #ffffff;
+    border-radius: 8px;
+    box-shadow: 0 2px 12px rgba(0,0,0,0.18);
+    z-index: 999;
+    overflow-y: auto;
+    overflow-x: hidden;
+    transition: transform 0.25s ease, opacity 0.2s ease;
+}
+
+.left-panel.collapsed {
+    transform: translateX(-340px);
+    opacity: 0;
+    pointer-events: none;
+}
+
+/* ==================== 右侧面板 (图层管理) ==================== */
+.right-panel {
+    position: absolute;
+    top: 56px; right: 8px;
+    width: 280px;
+    max-height: calc(100vh - 100px);
+    background: #ffffff;
+    border-radius: 8px;
+    box-shadow: 0 2px 12px rgba(0,0,0,0.18);
+    z-index: 999;
+    overflow-y: auto;
+    overflow-x: hidden;
+    transition: transform 0.25s ease, opacity 0.2s ease;
+}
+
+.right-panel.collapsed {
+    transform: translateX(300px);
+    opacity: 0;
+    pointer-events: none;
+}
+
+/* 滚动条 */
+.left-panel::-webkit-scrollbar,
+.right-panel::-webkit-scrollbar { width: 5px; }
+.left-panel::-webkit-scrollbar-track,
+.right-panel::-webkit-scrollbar-track { background: transparent; }
+.left-panel::-webkit-scrollbar-thumb,
+.right-panel::-webkit-scrollbar-thumb { background: #ccc; border-radius: 3px; }
+
+/* ==================== 可折叠分区 (GEE 风格) ==================== */
+.panel-section {
+    border-bottom: 1px solid #eee;
+}
+
+.panel-section:last-child { border-bottom: none; }
+
+.section-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 12px;
+    background: #f5f7fa;
+    border-bottom: 1px solid #eee;
+    cursor: pointer;
+    user-select: none;
+    transition: background 0.15s;
+}
+
+.section-header:hover { background: #eef2f7; }
+
+.section-icon {
+    font-size: 14px;
+    width: 18px;
+    text-align: center;
+}
+
+.section-title {
+    flex: 1;
+    font-size: 12px;
+    font-weight: 700;
+    color: #2c3e50;
+    letter-spacing: 0.2px;
+}
+
+.section-toggle {
+    font-size: 10px;
+    color: #7f8c8d;
+    transition: transform 0.2s;
+}
+
+.panel-section.collapsed .section-toggle {
+    transform: rotate(-90deg);
+}
+
+.section-body {
+    padding: 12px;
+    transition: max-height 0.2s ease;
+    overflow: hidden;
+}
+
+.panel-section.collapsed .section-body {
+    max-height: 0 !important;
+    padding-top: 0;
+    padding-bottom: 0;
+}
+
+/* 初始隐藏的分区 (用 display:none 控制可见性) */
+.panel-section.collapsible-hidden {
+    display: none;
+}
+
+/* ==================== ROI 工具 ==================== */
+.tool-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
     margin-bottom: 10px;
 }
 
-/* ==================== 按钮网格 ==================== */
-.btn-grid {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 8px;
-}
-
 .tool-btn {
-    padding: 12px 4px;
-    border: 1.5px solid #e0e0e0;
-    border-radius: 10px;
+    padding: 10px 4px;
+    border: 1px solid #dce1e6;
+    border-radius: 8px;
     background: #fff;
     cursor: pointer;
-    transition: all 0.2s;
+    transition: all 0.15s;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 4px;
-    font-size: 12px;
+    gap: 3px;
+    font-size: 11px;
     font-weight: 600;
     color: #555;
 }
@@ -209,6 +284,7 @@ html, body {
     border-color: #2e7d32;
     background: #e8f5e9;
     color: #1a472a;
+    box-shadow: 0 1px 4px rgba(46,125,50,0.2);
 }
 
 .tool-btn-danger:hover {
@@ -217,51 +293,56 @@ html, body {
     color: #c62828;
 }
 
-.tool-icon { font-size: 18px; }
+.tool-icon { font-size: 16px; }
 
-/* ==================== 信息网格 ==================== */
+/* ==================== ROI 信息 ==================== */
 .info-grid {
     display: grid;
-    gap: 4px;
+    gap: 2px;
 }
 
 .info-row {
     display: flex;
     justify-content: space-between;
-    padding: 5px 0;
+    padding: 4px 0;
     font-size: 12px;
+    border-bottom: 1px dashed #f0f0f0;
 }
 
+.info-row:last-child { border-bottom: none; }
 .info-label { color: #888; }
 .info-value { font-family: 'Consolas', monospace; font-weight: 600; color: #333; }
 
 /* ==================== 表单 ==================== */
-.form-group { margin-bottom: 12px; }
+.form-group { margin-bottom: 10px; }
+.form-group:last-child { margin-bottom: 0; }
 
 .form-group label {
     display: block;
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 600;
     color: #555;
-    margin-bottom: 5px;
+    margin-bottom: 4px;
 }
 
 .form-select {
     width: 100%;
-    padding: 8px 10px;
-    border: 1.5px solid #e0e0e0;
-    border-radius: 8px;
-    font-size: 13px;
+    padding: 6px 8px;
+    border: 1.5px solid #dce1e6;
+    border-radius: 6px;
+    font-size: 12px;
     background: #fff;
     cursor: pointer;
-    transition: border-color 0.2s;
+    transition: border-color 0.15s;
 }
 
 .form-select:focus { border-color: #2e7d32; outline: none; }
 
+.form-select-sm { font-size: 11px; padding: 4px 6px; }
+
 .form-slider {
     width: 100%;
-    height: 5px;
+    height: 4px;
     border-radius: 3px;
     background: #e0e0e0;
     outline: none;
@@ -272,12 +353,12 @@ html, body {
 .form-slider::-webkit-slider-thumb {
     -webkit-appearance: none;
     appearance: none;
-    width: 16px;
-    height: 16px;
+    width: 14px;
+    height: 14px;
     border-radius: 50%;
     background: #2e7d32;
     cursor: pointer;
-    box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+    box-shadow: 0 1px 3px rgba(0,0,0,0.3);
 }
 
 .slider-labels {
@@ -285,39 +366,39 @@ html, body {
     justify-content: space-between;
     font-size: 10px;
     color: #aaa;
-    margin-top: 3px;
+    margin-top: 2px;
 }
 
 .value-tag {
     display: inline-block;
-    padding: 1px 8px;
+    padding: 1px 7px;
     background: #e8f5e9;
-    border-radius: 10px;
+    border-radius: 8px;
     color: #1a472a;
     font-family: 'Consolas', monospace;
-    font-size: 12px;
+    font-size: 11px;
     margin-left: 4px;
 }
 
 .hint-text {
-    font-size: 11px;
+    font-size: 10px;
     color: #aaa;
     text-align: center;
-    margin-top: 6px;
+    margin-top: 5px;
 }
 
 /* ==================== 主按钮 ==================== */
 .btn-primary {
     width: 100%;
-    padding: 13px;
+    padding: 10px;
     border: none;
-    border-radius: 10px;
+    border-radius: 8px;
     background: linear-gradient(135deg, #2e7d32, #1b5e20);
     color: #fff;
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 700;
     cursor: pointer;
-    transition: all 0.2s;
+    transition: all 0.15s;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -325,7 +406,7 @@ html, body {
 }
 
 .btn-primary:hover:not(:disabled) {
-    box-shadow: 0 4px 16px rgba(46,125,50,0.4);
+    box-shadow: 0 3px 12px rgba(46,125,50,0.4);
     transform: translateY(-1px);
 }
 
@@ -334,17 +415,52 @@ html, body {
     cursor: not-allowed;
 }
 
-/* ==================== 图层管理 ==================== */
-.layer-list { display: flex; flex-direction: column; gap: 4px; }
+.btn-secondary {
+    width: 100%;
+    padding: 9px;
+    margin-bottom: 6px;
+    border: 1px solid #1565c0;
+    border-radius: 8px;
+    background: linear-gradient(135deg, #e3f2fd, #bbdefb);
+    color: #0d47a1;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.15s;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+}
+
+.btn-secondary:hover:not(:disabled) {
+    box-shadow: 0 3px 10px rgba(21,101,192,0.3);
+    transform: translateY(-1px);
+}
+
+.btn-secondary:disabled {
+    background: #eee;
+    border-color: #ccc;
+    color: #aaa;
+    cursor: not-allowed;
+}
+
+/* ==================== 图层列表 ==================== */
+.layer-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
 
 .layer-item {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 10px;
-    border-radius: 8px;
+    padding: 7px 8px;
+    border-radius: 6px;
     cursor: pointer;
-    transition: background 0.15s;
+    transition: background 0.12s;
+    flex-wrap: wrap;
 }
 
 .layer-item:hover { background: #f5f5f5; }
@@ -352,63 +468,76 @@ html, body {
 .layer-item input[type="radio"],
 .layer-item input[type="checkbox"] {
     accent-color: #2e7d32;
-    width: 16px;
-    height: 16px;
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
 }
 
-.layer-name { font-size: 12px; font-weight: 500; color: #444; }
+.layer-name {
+    font-size: 12px;
+    font-weight: 500;
+    color: #444;
+    flex: 1;
+}
+
+.layer-desc {
+    font-size: 10px;
+    color: #999;
+    width: 100%;
+    padding-left: 22px;
+}
 
 .layer-item-empty {
-    padding: 12px;
+    padding: 10px;
     text-align: center;
-    font-size: 12px;
+    font-size: 11px;
     color: #bbb;
     font-style: italic;
 }
 
-/* 图例 */
+/* ==================== 图例 ==================== */
 .legend-box {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
 }
 
 .legend-row {
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 12px;
+    font-size: 11px;
     color: #555;
 }
 
 .legend-swatch {
     width: 22px;
-    height: 14px;
-    border-radius: 3px;
+    height: 12px;
+    border-radius: 2px;
     flex-shrink: 0;
 }
 
-/* ==================== 结果 ==================== */
-.result-grid { display: grid; gap: 6px; }
+/* ==================== 预测结果 ==================== */
+.result-grid { display: grid; gap: 4px; }
 
 .result-row {
     display: flex;
     justify-content: space-between;
-    padding: 6px 0;
+    padding: 5px 0;
     border-bottom: 1px solid #f0f0f0;
-    font-size: 12px;
+    font-size: 11px;
 }
 
 .result-row .label { color: #888; }
 .result-row .val { font-weight: 700; color: #1a1a2e; }
-.result-row .val.highlight { color: #2e7d32; font-size: 14px; }
+.result-row .val.highlight { color: #2e7d32; font-size: 13px; }
 
 .result-message {
-    margin-top: 10px;
-    padding: 8px;
+    margin-top: 8px;
+    padding: 7px;
     background: #e8f5e9;
-    border-radius: 6px;
-    font-size: 12px;
+    border-radius: 5px;
+    font-size: 11px;
     color: #1b5e20;
     font-weight: 600;
     text-align: center;
@@ -417,32 +546,77 @@ html, body {
 /* ==================== 底部状态栏 ==================== */
 .bottom-bar {
     position: absolute;
-    bottom: 12px; left: 12px; right: 12px;
-    height: 34px;
+    bottom: 0; left: 0; right: 0;
+    height: 24px;
     display: flex;
     justify-content: space-between;
     align-items: center;
-    padding: 0 16px;
-    background: rgba(15, 25, 40, 0.88);
-    backdrop-filter: blur(10px);
-    border-radius: 10px;
+    padding: 0 14px;
+    background: rgba(26,35,50,0.92);
+    backdrop-filter: blur(8px);
     z-index: 999;
-    font-size: 11px;
+    font-size: 10px;
     color: rgba(255,255,255,0.85);
     font-family: 'Consolas', monospace;
 }
 
-.coord-display { display: flex; align-items: center; gap: 6px; }
-.coord-label { color: rgba(255,255,255,0.5); font-size: 10px; }
-.coord-sep { color: rgba(255,255,255,0.3); margin: 0 4px; }
+.coord-display { display: flex; align-items: center; gap: 4px; }
+.coord-label { color: rgba(255,255,255,0.5); font-size: 9px; }
+.coord-sep { color: rgba(255,255,255,0.3); margin: 0 3px; }
+
+/* ==================== 搜索结果下拉 ==================== */
+.search-results {
+    position: absolute;
+    top: 40px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 460px;
+    max-height: 320px;
+    overflow-y: auto;
+    background: #fff;
+    border-radius: 8px;
+    box-shadow: 0 4px 20px rgba(0,0,0,0.2);
+    z-index: 1500;
+    border: 1px solid #ddd;
+}
+
+.search-result-item {
+    padding: 8px 12px;
+    cursor: pointer;
+    border-bottom: 1px solid #f0f0f0;
+    transition: background 0.12s;
+}
+
+.search-result-item:hover { background: #f1f8e9; }
+.search-result-item:last-child { border-bottom: none; }
+
+.search-result-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: #2c3e50;
+}
+
+.search-result-meta {
+    font-size: 10px;
+    color: #888;
+    margin-top: 2px;
+}
+
+.search-results-empty {
+    padding: 12px;
+    text-align: center;
+    font-size: 11px;
+    color: #aaa;
+    font-style: italic;
+}
 
 /* ==================== 加载遮罩 ==================== */
 .loading-overlay {
     position: fixed;
     top: 0; left: 0;
     width: 100%; height: 100%;
-    background: rgba(0,0,0,0.55);
-    backdrop-filter: blur(6px);
+    background: rgba(0,0,0,0.5);
+    backdrop-filter: blur(5px);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -451,84 +625,81 @@ html, body {
 
 .loading-card {
     background: #fff;
-    padding: 36px 48px;
-    border-radius: 16px;
+    padding: 28px 40px;
+    border-radius: 12px;
     text-align: center;
-    box-shadow: 0 8px 40px rgba(0,0,0,0.4);
+    box-shadow: 0 8px 32px rgba(0,0,0,0.4);
 }
 
 .loading-spinner {
-    width: 42px;
-    height: 42px;
-    border: 4px solid #e8f5e9;
+    width: 36px;
+    height: 36px;
+    border: 3px solid #e8f5e9;
     border-top-color: #2e7d32;
     border-radius: 50%;
-    margin: 0 auto 14px;
+    margin: 0 auto 10px;
     animation: spin 0.8s linear infinite;
 }
 
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .loading-card p {
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 700;
     color: #1a1a2e;
 }
 
 .loading-subtext {
-    font-size: 11px;
+    font-size: 10px;
     font-weight: 400;
     color: #888;
-    margin-top: 4px;
+    margin-top: 3px;
 }
 
-/* ==================== Leaflet 覆盖样式 ==================== */
-/* 缩放控件位置 */
-.leaflet-top.leaflet-left { top: 80px; }
-.leaflet-control-zoom { border-radius: 8px !important; overflow: hidden; }
+/* ==================== Leaflet 控件位置覆盖 ==================== */
+.leaflet-top.leaflet-left { top: 56px; }
+.leaflet-top.leaflet-right { top: 56px; right: 8px; }
+.leaflet-bottom.leaflet-left { bottom: 28px; }
+.leaflet-bottom.leaflet-right { bottom: 28px; }
+
+.leaflet-control-zoom { border-radius: 6px !important; overflow: hidden; }
 .leaflet-control-zoom a {
-    width: 34px; height: 34px;
-    line-height: 34px;
-    font-size: 18px;
+    width: 30px; height: 30px;
+    line-height: 30px;
+    font-size: 16px;
 }
 
-/* 全屏按钮 */
 .leaflet-control-fullscreen a {
     background: #fff;
-    border-radius: 8px;
+    border-radius: 6px;
 }
 
-/* 比例尺 */
 .leaflet-control-scale-line {
     background: rgba(255,255,255,0.85);
-    border-radius: 4px;
+    border-radius: 3px;
     border: 1px solid rgba(0,0,0,0.2);
     color: #333;
-    font-size: 10px;
+    font-size: 9px;
 }
 
-/* Leaflet Draw 工具栏隐藏 (使用自定义按钮) */
 .leaflet-draw { display: none !important; }
 
-/* 绘制中的临时形状 */
 .leaflet-draw-tooltip {
-    background: rgba(15,25,40,0.9);
+    background: rgba(26,35,50,0.9);
     border: none;
-    border-radius: 6px;
+    border-radius: 5px;
     color: #fff;
-    font-size: 11px;
-    padding: 4px 8px;
+    font-size: 10px;
+    padding: 3px 7px;
 }
 
-/* 弹窗 */
 .leaflet-popup-content-wrapper {
-    border-radius: 10px;
-    box-shadow: 0 4px 16px rgba(0,0,0,0.2);
+    border-radius: 8px;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.2);
 }
 
-/* 隐藏 Leaflet 道具图标 */
 .leaflet-control-attribution {
     background: rgba(255,255,255,0.7);
-    border-radius: 4px;
+    border-radius: 3px;
     font-size: 9px;
 }

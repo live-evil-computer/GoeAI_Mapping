@@ -26,7 +26,8 @@ from fastapi.responses import HTMLResponse, JSONResponse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from services.gee_service import fetch_embedding_imagery, initialize_gee
-from services.prediction_service import predict_rice, get_model
+from services.prediction_service import predict_rice, get_model, fetch_embedding_preview
+from services.cache_service import PatchCache
 
 # ==================== 日志配置 ====================
 logging.basicConfig(
@@ -80,6 +81,7 @@ class StatsResponse(BaseModel):
 class PredictResponse(BaseModel):
     status: str
     prediction_image: Optional[str] = None
+    embedding_image: Optional[str] = None
     bounds: Optional[Dict[str, float]] = None
     shape: Optional[List[int]] = None
     stats: Optional[StatsResponse] = None
@@ -162,6 +164,33 @@ async def api_fetch_imagery(request: FetchImageryRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/api/fetch-embedding-preview")
+async def api_fetch_embedding_preview(request: PredictRequest):
+    """
+    API端点: 仅获取Embedding影像并生成RGB预览 (不运行模型推理)
+    用于在地图上展示Satellite Embedding可视化
+    """
+    try:
+        geojson_dict = {
+            "type": request.geojson.type,
+            "coordinates": request.geojson.coordinates
+        }
+
+        result = fetch_embedding_preview(geojson_dict, request.year)
+
+        return JSONResponse({
+            'status': result['status'],
+            'embedding_image': result.get('embedding_image'),
+            'bounds': result.get('bounds'),
+            'shape': result.get('shape'),
+            'message': result.get('message', '')
+        })
+
+    except Exception as e:
+        logger.error(f"Fetch embedding preview failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/predict", response_model=PredictResponse)
 async def api_predict(request: PredictRequest):
     """
@@ -179,6 +208,7 @@ async def api_predict(request: PredictRequest):
         return PredictResponse(
             status=result['status'],
             prediction_image=result.get('prediction_image'),
+            embedding_image=result.get('embedding_image'),
             bounds=result.get('bounds'),
             shape=result.get('shape'),
             stats=result.get('stats'),
@@ -246,6 +276,28 @@ async def api_predict_from_file(file: UploadFile = File(...)):
 
     except Exception as e:
         logger.error(f"File prediction failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/cache/status")
+async def cache_status():
+    """查看缓存统计信息"""
+    try:
+        cache = PatchCache()
+        stats = cache.get_stats()
+        return {"status": "success", **stats}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/cache/clear")
+async def cache_clear():
+    """清空缓存"""
+    try:
+        cache = PatchCache()
+        cache.clear()
+        return {"status": "success", "message": "缓存已清空"}
+    except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 

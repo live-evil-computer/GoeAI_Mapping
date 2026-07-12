@@ -15,13 +15,12 @@ class InferenceConfig:
     # --- 设备 ---
     DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-    # --- 推理参数 ---
-    PATCH_SIZE = 512
-    STRIDE = 256
+    # --- 推理参数 (匹配训练时的256x256) ---
+    PATCH_SIZE = 256
+    STRIDE = 128
     PROBABILITY_THRESHOLD = 0.5
 
     # --- 模型权重路径 ---
-    # 优先使用环境变量，便于容器化部署
     MODEL_PATH = os.environ.get(
         'MODEL_PATH',
         os.path.join(os.path.dirname(__file__), '..', 'weights', 'unet64_round7.pth')
@@ -31,8 +30,23 @@ class InferenceConfig:
     EMBEDDING_COLLECTION = 'GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL'
     EMBEDDING_SCALE = 30  # 米/像元
     EMBEDDING_BANDS = 64  # 嵌入维度
+    BAND_NAMES = [f'A{i:02d}' for i in range(64)]  # A00-A63
+
+    # --- 缓存配置 ---
+    # Patch网格: 256×256像素, 30m, EPSG:4326
+    PATCH_PIXELS = 256  # 每个patch的像素数
+    # 30m转换为度 (赤道附近近似)
+    PATCH_PIXEL_DEG = 30.0 / 111320.0  # ≈0.0002695°
+    # 单个patch的度数跨度
+    PATCH_DEG = PATCH_PIXELS * PATCH_PIXEL_DEG  # ≈0.069° ≈7.68km
+    # 缓存目录
+    CACHE_DIR = os.environ.get(
+        'CACHE_DIR',
+        os.path.join(os.path.dirname(__file__), '..', 'cache')
+    )
+    CACHE_DB = os.path.join(CACHE_DIR, 'metadata.db') if CACHE_DIR else None
+    PATCH_DIR = os.path.join(CACHE_DIR, 'patches') if CACHE_DIR else None
 
     # --- 输出可视化 ---
-    # 概率值到颜色的映射 (R, G, B, A)
     COLORMAP_LOW = (0, 0, 0, 0)        # 低概率: 透明
     COLORMAP_HIGH = (46, 125, 50, 200)  # 高概率: 绿色 (水稻)
