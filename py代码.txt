@@ -1,0 +1,736 @@
+!pip install rasterio
+!pip install geopandas
+!pip install torch torchvision albumentations matplotlib
+!pip install rasterio
+!pip install tqdm
+
+
+# 挂载Google Drive
+from google.colab import drive
+drive.mount('/content/drive')
+
+
+
+
+
+
+
+
+
+
+
+
+###训练影像分块处理逻辑
+
+import rasterio
+import numpy as np
+import os
+from rasterio.windows import Window
+
+# ===== 设置路径 =====
+embedding_paths = [
+    '/content/drive/MyDrive/GEE_exports/embedding_2023_JPN0711-0000000000-0000000000.tif',
+    '/content/drive/MyDrive/GEE_exports/embedding_2023_JPN0711-0000000000-0000003072.tif'
+]
+
+label_path = '/content/drive/MyDrive/GEE_Export/jpn_trimask_rvw_2023_JPN0711.tif'
+gt_path = '/content/drive/MyDrive/GEE_Export/jpn_rice_gt_2023_JPN0711.tif'
+
+output_dir = '/content/drive/MyDrive/GEE_exports/JPN64_image_patches'
+label_output_dir = '/content/drive/MyDrive/GEE_exports/JPN64_label_patches'
+gt_output_dir = '/content/drive/MyDrive/GEE_exports/JPN64_gt_patches'
+
+os.makedirs(output_dir, exist_ok=True)
+os.makedirs(label_output_dir, exist_ok=True)
+os.makedirs(gt_output_dir, exist_ok=True)
+
+# 打开 embedding 文件
+src_list = [rasterio.open(p) for p in embedding_paths]
+
+# 参考影像元数据
+ref_meta = src_list[0].meta.copy()
+ref_transform = src_list[0].transform
+ref_crs = src_list[0].crs
+ref_res = (ref_transform.a, -ref_transform.e)  # 像元大小
+
+# 打开标签和 GT
+label_src = rasterio.open(label_path)
+gt_src = rasterio.open(gt_path)
+
+# 获取整体 bounding box（四个 tile 的最小包络矩形）
+all_bounds = [s.bounds for s in src_list]
+minx = min(b.left for b in all_bounds)
+maxx = max(b.right for b in all_bounds)
+miny = min(b.bottom for b in all_bounds)
+maxy = max(b.top for b in all_bounds)
+
+# 总行列数
+total_width = int(round((maxx - minx) / ref_res[0]))
+total_height = int(round((maxy - miny) / ref_res[1]))
+
+# ===== 切 patch =====
+tile_size = 256
+patch_id = 0
+
+for row_off in range(0, total_height, tile_size):
+    for col_off in range(0, total_width, tile_size):
+        if row_off + tile_size > total_height or col_off + tile_size > total_width:
+            continue
+
+        x_min = minx + col_off * ref_res[0]
+        y_max = maxy - row_off * ref_res[1]
+
+        # 存储拼好的影像 patch
+        patch_data = np.full((ref_meta["count"], tile_size, tile_size), 255, dtype=np.float32)
+
+        # 从 embedding tiles 读取数据
+        for src in src_list:
+            if not (
+                src.bounds.right <= x_min or
+                src.bounds.left >= x_min + tile_size * ref_res[0] or
+                src.bounds.top <= y_max - tile_size * ref_res[1] or
+                src.bounds.bottom >= y_max
+            ):
+                win_col_off = int((x_min - src.bounds.left) / ref_res[0])
+                win_row_off = int((src.bounds.top - y_max) / ref_res[1])
+                window = Window(win_col_off, win_row_off, tile_size, tile_size)
+
+                try:
+                    data_part = src.read(window=window, boundless=True, fill_value=255)
+                    patch_data = np.where(patch_data == 255, data_part, patch_data)
+                except Exception:
+                    pass
+
+        # 标签 patch
+        label_win_col_off = int((x_min - label_src.bounds.left) / ref_res[0])
+        label_win_row_off = int((label_src.bounds.top - y_max) / ref_res[1])
+        label_window = Window(label_win_col_off, label_win_row_off, tile_size, tile_size)
+        label_patch = label_src.read(1, window=label_window, boundless=True, fill_value=255)
+
+        # GT patch
+        gt_win_col_off = int((x_min - gt_src.bounds.left) / ref_res[0])
+        gt_win_row_off = int((gt_src.bounds.top - y_max) / ref_res[1])
+        gt_window = Window(gt_win_col_off, gt_win_row_off, tile_size, tile_size)
+        gt_patch = gt_src.read(1, window=gt_window, boundless=True, fill_value=255)
+
+        # 筛除无效 patch
+        if np.any(patch_data == 255) or np.any(np.isnan(patch_data)) or np.any(label_patch == 255) or np.any(gt_patch == 255):
+            continue
+
+        # 保存影像 patch
+        patch_meta = ref_meta.copy()
+        patch_meta.update({
+            'height': tile_size,
+            'width': tile_size,
+            'transform': rasterio.transform.from_origin(x_min, y_max, ref_res[0], ref_res[1]),
+            'dtype': 'float32'
+        })
+        patch_path = os.path.join(output_dir, f'image_{patch_id:04d}.tif')
+        with rasterio.open(patch_path, 'w', **patch_meta) as dst:
+            dst.write(patch_data)
+
+        # 保存标签 patch
+        label_patch_meta = label_src.meta.copy()
+        label_patch_meta.update({
+            'height': tile_size,
+            'width': tile_size,
+            'transform': rasterio.transform.from_origin(x_min, y_max, ref_res[0], ref_res[1])
+        })
+        label_patch_path = os.path.join(label_output_dir, f'label_{patch_id:04d}.tif')
+        with rasterio.open(label_patch_path, 'w', **label_patch_meta) as dst_label:
+            dst_label.write(label_patch, 1)
+
+        # 保存 GT patch
+        gt_patch_meta = gt_src.meta.copy()
+        gt_patch_meta.update({
+            'height': tile_size,
+            'width': tile_size,
+            'transform': rasterio.transform.from_origin(x_min, y_max, ref_res[0], ref_res[1])
+        })
+        gt_patch_path = os.path.join(gt_output_dir, f'gt_{patch_id:04d}.tif')
+        with rasterio.open(gt_patch_path, 'w', **gt_patch_meta) as dst_gt:
+            dst_gt.write(gt_patch, 1)
+
+        patch_id += 1
+
+print(f"✅ 成功生成 {patch_id} 个有效的 256x256 patch（含影像、标签和 GT）")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+####基于AP-UDL算法的模型训练与预测
+# ==========================================
+# 1. 环境准备与配置 (Configuration)
+# ==========================================
+import os
+import gc
+import numpy as np
+import rasterio
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import precision_score, recall_score, f1_score, confusion_matrix
+from tqdm.notebook import tqdm
+
+class Config:
+    # --- 路径配置 ---
+    BASE_DIR = '/content/drive/MyDrive/GEE_exports'
+    MODEL_SAVE_DIR = '/content/drive/MyDrive/Models_UNet_SelfTrain'
+
+    # --- 数据配置 ---
+    REGIONS = ['US64', 'JPN64', 'FY64']
+    IN_CHANNELS = 64
+    NUM_CLASSES = 2
+
+    # --- 训练超参 ---
+    DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    ROUNDS = 7
+    EPOCHS = 13
+    BATCH_SIZE = 15
+    LR = 1e-4
+
+    # --- 测试集比例 ---
+    TEST_RATIO = 0.2
+    VAL_RATIO = 0.2
+
+    @staticmethod
+    def mkdirs():
+        os.makedirs(Config.MODEL_SAVE_DIR, exist_ok=True)
+
+Config.mkdirs()
+
+# ==========================================
+# 2. 数据集定义 (Dataset)
+# ==========================================
+class MultiRegionDataset(Dataset):
+    def __init__(self, image_paths, label_paths, is_gt=False):
+        self.image_paths = image_paths
+        self.label_paths = label_paths
+        self.is_gt = is_gt
+
+    def __len__(self):
+        return len(self.image_paths)
+
+    def __getitem__(self, idx):
+        try:
+            with rasterio.open(self.image_paths[idx]) as src:
+                image = src.read().astype(np.float32)
+            with rasterio.open(self.label_paths[idx]) as src:
+                label = src.read(1).astype(np.uint8)
+            return torch.from_numpy(image), torch.from_numpy(label).long()
+        except Exception as e:
+            return torch.zeros((Config.IN_CHANNELS, 256, 256)), torch.zeros((256, 256)).long()
+
+# ==========================================
+# 3. 模型定义 (U-Net)
+# ==========================================
+class DoubleConv(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        self.double_conv = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, 3, padding=1),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, 3, padding=1),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True)
+        )
+    def forward(self, x): return self.double_conv(x)
+
+class UNet(nn.Module):
+    def __init__(self, in_channels=64, num_classes=2):
+        super().__init__()
+        self.enc1 = DoubleConv(in_channels, 64)
+        self.enc2 = DoubleConv(64, 128)
+        self.enc3 = DoubleConv(128, 256)
+        self.enc4 = DoubleConv(256, 512)
+        self.pool = nn.MaxPool2d(2)
+        self.bottleneck = DoubleConv(512, 1024)
+        self.up4 = nn.ConvTranspose2d(1024, 512, 2, stride=2)
+        self.dec4 = DoubleConv(1024, 512)
+        self.up3 = nn.ConvTranspose2d(512, 256, 2, stride=2)
+        self.dec3 = DoubleConv(512, 256)
+        self.up2 = nn.ConvTranspose2d(256, 128, 2, stride=2)
+        self.dec2 = DoubleConv(256, 128)
+        self.up1 = nn.ConvTranspose2d(128, 64, 2, stride=2)
+        self.dec1 = DoubleConv(128, 64)
+        self.out_conv = nn.Conv2d(64, num_classes, 1)
+
+    def forward(self, x):
+        e1 = self.enc1(x)
+        e2 = self.enc2(self.pool(e1))
+        e3 = self.enc3(self.pool(e2))
+        e4 = self.enc4(self.pool(e3))
+        b = self.bottleneck(self.pool(e4))
+        d4 = self.dec4(torch.cat([self.up4(b), e4], dim=1))
+        d3 = self.dec3(torch.cat([self.up3(d4), e3], dim=1))
+        d2 = self.dec2(torch.cat([self.up2(d3), e2], dim=1))
+        d1 = self.dec1(torch.cat([self.up1(d2), e1], dim=1))
+        return self.out_conv(d1)
+
+# ==========================================
+# 4. 智能数据管理器 (Smart DataManager)
+# ==========================================
+class DataManager:
+    @staticmethod
+    def split_data_once():
+        all_samples_with_gt = []
+        all_samples_no_gt = []
+
+        print("🔍 Scanning Data & Auto-Detecting GT...")
+        for region in Config.REGIONS:
+            img_dir = os.path.join(Config.BASE_DIR, f'{region}_image_patches')
+            gt_dir  = os.path.join(Config.BASE_DIR, f'{region}_gt_patches')
+
+            has_gt_folder = os.path.exists(gt_dir)
+            if has_gt_folder:
+                print(f"  -> [{region}] detected GT folder. Candidates for Test Set.")
+            else:
+                print(f"  -> [{region}] no GT detected. Training only.")
+
+            if not os.path.exists(img_dir): continue
+
+            valid_files = [f for f in os.listdir(img_dir) if f.endswith('.tif')]
+            for f in valid_files:
+                fid = f.split('_')[1].split('.')[0]
+                sample = {'region': region, 'id': fid}
+                if has_gt_folder and os.path.exists(os.path.join(gt_dir, f'gt_{fid}.tif')):
+                    all_samples_with_gt.append(sample)
+                else:
+                    all_samples_no_gt.append(sample)
+
+        print(f"  -> Total samples with GT: {len(all_samples_with_gt)}")
+        print(f"  -> Total samples w/o GT:  {len(all_samples_no_gt)}")
+
+        if len(all_samples_with_gt) > 0:
+            train_val_gt, test_set = train_test_split(
+                all_samples_with_gt, test_size=Config.TEST_RATIO, random_state=42
+            )
+        else:
+            train_val_gt, test_set = [], []
+            print("⚠️ Warning: No GT data found! Test set is empty.")
+
+        train_val_candidates = train_val_gt + all_samples_no_gt
+        train_set, val_set = train_test_split(
+            train_val_candidates, test_size=Config.VAL_RATIO, random_state=42
+        )
+
+        print(f"\n📊 Final Dataset Split:")
+        print(f"  Train : {len(train_set)} (Uses Pseudo Labels)")
+        print(f"  Val   : {len(val_set)} (Uses Pseudo Labels)")
+        print(f"  Test  : {len(test_set)} (Uses GT) -> 🔒 ISOLATED")
+
+        return train_set, val_set, test_set
+
+    @staticmethod
+    def get_paths_from_samples(sample_list, mode='pseudo', pseudo_ver='original'):
+        img_paths, lbl_paths = [], []
+        for s in sample_list:
+            region, fid = s['region'], s['id']
+            img_paths.append(os.path.join(Config.BASE_DIR, f'{region}_image_patches/image_{fid}.tif'))
+            if mode == 'gt':
+                lbl_paths.append(os.path.join(Config.BASE_DIR, f'{region}_gt_patches/gt_{fid}.tif'))
+            else:
+                folder = f'{region}_label_patches' if pseudo_ver == 'original' else f'{region}_label_pseudo'
+                lbl_paths.append(os.path.join(Config.BASE_DIR, f'{folder}/label_{fid}.tif'))
+        return img_paths, lbl_paths
+
+# ==========================================
+# 5. 伪标签更新 (LabelRefiner)
+# ==========================================
+class LabelRefiner:
+    @staticmethod
+    def update(model, image_paths, label_paths, save_dir):
+        os.makedirs(save_dir, exist_ok=True)
+        model.eval()
+        device = Config.DEVICE
+
+        with torch.no_grad():
+            for img_path, lbl_path in tqdm(zip(image_paths, label_paths), total=len(image_paths), desc="Updating Labels", leave=False):
+                with rasterio.open(img_path) as src: image = src.read().astype(np.float32)
+                with rasterio.open(lbl_path) as src: label = src.read(1).astype(np.uint8)
+
+                img_t = torch.from_numpy(image).unsqueeze(0).to(device)
+                prob_map = torch.sigmoid(model(img_t).squeeze(0)[1]).cpu().numpy()
+
+                updated_label = label.copy()
+                flat_probs = prob_map.ravel()
+
+                mask1 = (label == 1)
+                if mask1.sum() > 0:
+                    thr1 = np.percentile(flat_probs[mask1.ravel()], 7)
+                    updated_label[mask1 & (prob_map <= thr1) & (prob_map < 0.2)] = 2
+
+                mask2 = (label == 2)
+                if mask2.sum() > 0:
+                    hi_thr = np.percentile(flat_probs[mask2.ravel()], 93)
+                    lo_thr = np.percentile(flat_probs[mask2.ravel()], 7)
+                    updated_label[mask2 & (prob_map >= hi_thr) & (prob_map > 0.8)] = 1
+                    updated_label[mask2 & (prob_map <= lo_thr) & (prob_map < 0.2)] = 0
+
+                mask0 = (label == 0)
+                if mask0.sum() > 0:
+                    hi_thr0 = np.percentile(flat_probs[mask0.ravel()], 93)
+                    updated_label[mask0 & (prob_map >= hi_thr0) & (prob_map > 0.85)] = 2
+
+                profile = rasterio.open(lbl_path).profile
+                profile.update(count=1, dtype=rasterio.uint8)
+                with rasterio.open(os.path.join(save_dir, os.path.basename(lbl_path)), 'w', **profile) as dst:
+                    dst.write(updated_label.astype(np.uint8), 1)
+
+# ==========================================
+# 🌟 新增：伪标签统计与GT评估工具类 (LabelStats)
+# ==========================================
+class LabelStats:
+    @staticmethod
+    def count_pixel_classes(label_paths):
+        """统计伪标签 0/1/2 三类像元总数与占比"""
+        count_0 = 0
+        count_1 = 0
+        count_2 = 0
+        for lbl_path in tqdm(label_paths, desc="Counting Pseudo-Label Pixels", leave=False):
+            try:
+                with rasterio.open(lbl_path) as src:
+                    lbl = src.read(1)
+                count_0 += (lbl == 0).sum()
+                count_1 += (lbl == 1).sum()
+                count_2 += (lbl == 2).sum()
+            except Exception:
+                continue
+        total = count_0 + count_1 + count_2
+        return count_0, count_1, count_2, total
+
+    @staticmethod
+    def compute_pseudo_vs_gt(pseudo_paths, gt_paths):
+        """基于真实GT评估伪标签质量，计算水稻(1)的OA/Precision/Recall/F1"""
+        all_pseudo = []
+        all_gt = []
+        for p_path, g_path in tqdm(zip(pseudo_paths, gt_paths), desc="Evaluating Pseudo vs GT", leave=False):
+            try:
+                with rasterio.open(p_path) as src:
+                    pseudo = src.read(1)
+                with rasterio.open(g_path) as src:
+                    gt = src.read(1)
+                # 有效掩码：忽略GT无效值(255) + 伪标签忽略类(2)
+                mask = (gt != 255) & (pseudo != 2)
+                if mask.sum() == 0:
+                    continue
+                all_pseudo.append(pseudo[mask])
+                all_gt.append(gt[mask])
+            except Exception:
+                continue
+
+        if not all_pseudo:
+            return 0.0, 0.0, 0.0, 0.0
+
+        y_pred = np.concatenate(all_pseudo)
+        y_true = np.concatenate(all_gt)
+
+        # 计算分类指标
+        tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+        precision = precision_score(y_true, y_pred, zero_division=0)
+        recall = recall_score(y_true, y_pred, zero_division=0)
+        f1 = f1_score(y_true, y_pred, zero_division=0)
+        oa = (tp + tn) / (tp + tn + fp + fn + 1e-6)
+
+        return oa, precision, recall, f1
+
+# ==========================================
+# 6. 训练与测试引擎 (Trainer & FinalTester)
+# ==========================================
+class Trainer:
+    def __init__(self, model, train_loader, val_loader):
+        self.model = model
+        self.train_loader = train_loader
+        self.val_loader = val_loader # 传入验证集Loader
+        self.optimizer = torch.optim.Adam(model.parameters(), lr=Config.LR)
+        self.criterion = nn.BCEWithLogitsLoss(reduction='none')
+        self.device = Config.DEVICE
+
+    def train_epoch(self, epoch):
+        self.model.train()
+        epoch_loss = 0
+        pbar = tqdm(self.train_loader, desc=f'Train Ep {epoch}', leave=False)
+        for imgs, lbls in pbar:
+            imgs, lbls = imgs.to(self.device), lbls.to(self.device)
+            preds = self.model(imgs)[:, 1, :, :]
+
+            valid_mask = (lbls != 2).float()
+            binary_lbls = (lbls == 1).float()
+            weights = torch.where(binary_lbls == 1, 1.0, 0.3)
+
+            loss = (self.criterion(preds, binary_lbls) * weights * valid_mask).sum() / (valid_mask.sum() + 1e-6)
+
+            self.optimizer.zero_grad()
+            loss.backward()
+            self.optimizer.step()
+            epoch_loss += loss.item()
+            pbar.set_postfix({'loss': f'{loss.item():.4f}'})
+        return epoch_loss / len(self.train_loader)
+
+    def validate(self):
+        """新增：在每个 Epoch 结束时计算验证集指标"""
+        self.model.eval()
+        preds_all, labels_all = [], []
+
+        with torch.no_grad():
+            for imgs, lbls in self.val_loader:
+                imgs, lbls = imgs.to(self.device), lbls.to(self.device)
+
+                # 预测
+                outputs = self.model(imgs)
+                probs = torch.sigmoid(outputs[:, 1, :, :])
+                preds = (probs > 0.5).long()
+
+                # 同样应用 Mask (忽略2)
+                mask = (lbls != 2)
+                if mask.sum() > 0:
+                    preds_all.append(preds[mask].cpu().numpy())
+                    labels_all.append(lbls[mask].cpu().numpy())
+
+        if len(preds_all) == 0:
+            return 0, 0, 0
+
+        y_pred = np.concatenate(preds_all)
+        y_true = np.concatenate(labels_all)
+
+        precision = precision_score(y_true, y_pred, zero_division=0)
+        recall = recall_score(y_true, y_pred, zero_division=0)
+        f1 = f1_score(y_true, y_pred, zero_division=0)
+
+        return precision, recall, f1
+
+    def run(self, save_path):
+        print(f"{'Epoch':<6} | {'Train Loss':<10} | {'Val P':<8} | {'Val R':<8} | {'Val F1':<8}")
+        print("-" * 55)
+
+        for epoch in range(1, Config.EPOCHS + 1):
+            # 1. 训练
+            loss = self.train_epoch(epoch)
+
+            # 2. 验证 (新增)
+            val_p, val_r, val_f1 = self.validate()
+
+            # 3. 打印
+            print(f"{epoch:<6} | {loss:.4f}     | {val_p:.4f}   | {val_r:.4f}   | {val_f1:.4f}")
+
+        torch.save(self.model.state_dict(), save_path)
+        print(f"    -> Model saved: {os.path.basename(save_path)}")
+
+class FinalTester:
+    @staticmethod
+    def evaluate(model, test_loader):
+        model.eval()
+        device = Config.DEVICE
+        all_preds, all_gts = [], []
+
+        print("\n🔒 Performing FINAL Evaluation on Ground Truth...")
+        with torch.no_grad():
+            for imgs, gts in tqdm(test_loader, desc="Testing on GT"):
+                imgs, gts = imgs.to(device), gts.to(device)
+                probs = torch.sigmoid(model(imgs)[:, 1, :, :])
+                preds = (probs > 0.5).long()
+
+                valid_mask = (gts != 255)
+                if valid_mask.sum() > 0:
+                    all_preds.append(preds[valid_mask].cpu().numpy())
+                    all_gts.append(gts[valid_mask].cpu().numpy())
+
+        if len(all_gts) == 0:
+            print("❌ Error: No valid GT pixels found.")
+            return
+
+        y_pred = np.concatenate(all_preds)
+        y_true = np.concatenate(all_gts)
+
+        tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+        precision = tp / (tp + fp + 1e-6)
+        recall = tp / (tp + fn + 1e-6)
+        f1 = 2 * precision * recall / (precision + recall + 1e-6)
+        iou = tp / (tp + fp + fn + 1e-6)
+        oa = (tp + tn) / (tp + tn + fp + fn)
+
+        print("\n" + "="*40)
+        print("🏆 FINAL TEST RESULTS (Ground Truth)")
+        print("="*40)
+        print(f" Precision : {precision:.4f}")
+        print(f" Recall    : {recall:.4f}")
+        print(f" F1-Score  : {f1:.4f}")
+        print(f" IoU       : {iou:.4f}")
+        print(f" OA        : {oa:.4f}")
+        print("="*40 + "\n")
+
+# ==========================================
+# 7. 主执行流程 (Main Pipeline)
+# ==========================================
+def run_pipeline():
+    train_set, val_set, test_set = DataManager.split_data_once()
+
+    test_loader = None
+    if len(test_set) > 0:
+        test_imgs, test_gts = DataManager.get_paths_from_samples(test_set, mode='gt')
+        test_loader = DataLoader(
+            MultiRegionDataset(test_imgs, test_gts, is_gt=True),
+            batch_size=Config.BATCH_SIZE, shuffle=False
+        )
+
+    best_model_path = None
+
+    for round_idx in range(1, Config.ROUNDS + 1):
+        print(f"\n{'='*20} Round {round_idx} / {Config.ROUNDS} {'='*20}")
+
+        ver = 'original' if round_idx == 1 else 'pseudo'
+        train_imgs, train_lbls = DataManager.get_paths_from_samples(train_set, mode='pseudo', pseudo_ver=ver)
+        val_imgs, val_lbls = DataManager.get_paths_from_samples(val_set, mode='pseudo', pseudo_ver=ver)
+
+        # ===================== 🌟 新增核心功能：每轮训练前统计+评估 =====================
+        # 1. 统计训练+验证集伪标签像元数量
+        all_pseudo_paths = train_lbls + val_lbls
+        cnt0, cnt1, cnt2, total = LabelStats.count_pixel_classes(all_pseudo_paths)
+        print(f"\n📊 Round {round_idx} - Pseudo-Label Pixel Statistics:")
+        print(f"  Class 0 (背景)  : {cnt0:,}  ({cnt0/total:.2%})")
+        print(f"  Class 1 (水稻)  : {cnt1:,}  ({cnt1/total:.2%})")
+        print(f"  Class 2 (忽略)  : {cnt2:,}  ({cnt2/total:.2%})")
+        print(f"  Total Pixels    : {total:,}")
+
+        # 2. 基于GT集评估伪标签质量
+        gt_samples = test_set + [s for s in train_set+val_set if os.path.exists(
+            os.path.join(Config.BASE_DIR, f"{s['region']}_gt_patches/gt_{s['id']}.tif")
+        )]
+        if gt_samples:
+            gt_imgs, gt_lbls = DataManager.get_paths_from_samples(gt_samples, mode='gt')
+            pseudo_imgs, pseudo_lbls_gt = DataManager.get_paths_from_samples(gt_samples, mode='pseudo', pseudo_ver=ver)
+            oa, precision, recall, f1 = LabelStats.compute_pseudo_vs_gt(pseudo_lbls_gt, gt_lbls)
+            print(f"\n🎯 Round {round_idx} - Pseudo-Label vs GT Metrics (Rice):")
+            print(f"  OA          : {oa:.4f}")
+            print(f"  Precision   : {precision:.4f}")
+            print(f"  Recall      : {recall:.4f}")
+            print(f"  F1-Score    : {f1:.4f}")
+        else:
+            print(f"\n⚠️ Round {round_idx}: No GT samples available for pseudo-label evaluation")
+        # ============================================================================
+
+        train_loader = DataLoader(MultiRegionDataset(train_imgs, train_lbls), batch_size=Config.BATCH_SIZE, shuffle=True)
+        val_loader = DataLoader(MultiRegionDataset(val_imgs, val_lbls), batch_size=Config.BATCH_SIZE, shuffle=False)
+
+        model = UNet(in_channels=Config.IN_CHANNELS).to(Config.DEVICE)
+        trainer = Trainer(model, train_loader, val_loader)
+
+        save_path = os.path.join(Config.MODEL_SAVE_DIR, f"unet64_round{round_idx}.pth")
+        trainer.run(save_path)
+        best_model_path = save_path
+
+        print("🔧 Updating Pseudo Labels (Train/Val only)...")
+        for region in Config.REGIONS:
+            region_samples = [s for s in (train_set + val_set) if s['region'] == region]
+            if not region_samples: continue
+
+            r_imgs, r_lbls = DataManager.get_paths_from_samples(region_samples, mode='pseudo', pseudo_ver=ver)
+            pseudo_dir = os.path.join(Config.BASE_DIR, f'{region}_label_pseudo')
+
+            LabelRefiner.update(model, r_imgs, r_lbls, pseudo_dir)
+
+        del model, trainer, train_loader
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    if test_loader:
+        print("\n🏁 Training Finished. Loading best model for Final Test...")
+        final_model = UNet(in_channels=Config.IN_CHANNELS).to(Config.DEVICE)
+        final_model.load_state_dict(torch.load(best_model_path))
+        FinalTester.evaluate(final_model, test_loader)
+    else:
+        print("❌ Final Test Skipped (No GT found).")
+
+# ==========================================
+# 8. 推理模块 (Inference)
+# ==========================================
+def run_inference(model_path, tif_path, output_path):
+    print(f"\n🚀 Starting Inference on {os.path.basename(tif_path)}")
+    model = UNet(in_channels=Config.IN_CHANNELS, num_classes=Config.NUM_CLASSES).to(Config.DEVICE)
+    if not os.path.exists(model_path):
+        print(f"❌ Model not found: {model_path}")
+        return
+    model.load_state_dict(torch.load(model_path, map_location=Config.DEVICE))
+    model.eval()
+
+    with rasterio.open(tif_path) as src:
+        image = src.read().astype(np.float32)
+        profile = src.profile.copy()
+
+    c, h, w = image.shape
+    prob_map = np.zeros((h, w), dtype=np.float32)
+    count_map = np.zeros((h, w), dtype=np.uint16)
+
+    patch_size = 512
+    stride = 256
+    print(f"   Image Shape: {h}x{w}, Patch: {patch_size}, Stride: {stride}")
+
+    with torch.no_grad():
+        for r in tqdm(range(0, h - patch_size + 1, stride), desc="Sliding Window"):
+            for c in range(0, w - patch_size + 1, stride):
+                img_patch = image[:, r:r+patch_size, c:c+patch_size]
+                tensor = torch.from_numpy(img_patch).unsqueeze(0).to(Config.DEVICE)
+                pred = torch.softmax(model(tensor), dim=1)[:, 1, :, :].cpu().numpy().squeeze()
+                prob_map[r:r+patch_size, c:c+patch_size] += pred
+                count_map[r:r+patch_size, c:c+patch_size] += 1
+
+    count_map[count_map == 0] = 1
+    result = prob_map / count_map
+
+    profile.update(dtype=rasterio.float32, count=1, compress='lzw')
+    with rasterio.open(output_path, 'w', **profile) as dst:
+        dst.write(result.astype(np.float32), 1)
+    print(f"✅ Prediction Saved: {output_path}")
+
+# ==========================================
+# 9. 运行入口
+# ==========================================
+MODE = 'train'
+
+if __name__ == '__main__':
+    if MODE == 'train':
+        run_pipeline()
+    elif MODE == 'predict':
+        model_file = os.path.join(Config.MODEL_SAVE_DIR, "unet64_round7.pth")
+        input_tif = "/content/drive/MyDrive/GEE_Export/S2CA_Stacked_64bands_filled0.tif"
+        output_tif = "/content/drive/MyDrive/predicted2_CA64_AutoGT.tif"
+        if os.path.exists(input_tif):
+            run_inference(model_file, input_tif, output_tif)
+        else:
+            print(f"❌ Input file not found: {input_tif}")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,378 @@
+######GEE的JS代码，主要用于生成驱动深度学习训练的伪标签，核心是基于移栽期光学波段的riceTcolour-NDWI-NDVI水稻三类伪标签生成
+
+
+
+var roi = /* color: #0b4a8b */ee.Geometry.Polygon(
+        [[[-122.34255133325158, 39.41573374632519],
+          [-122.33005271347623, 39.139910188094426],
+          [-121.91436659045563, 39.17458136576443],
+          [-121.55826316269498, 39.293122346103104],
+          [-121.62143454941373, 39.65565987797188],
+          [-121.9303123987626, 39.69731648802136],
+          [-122.26138816269498, 39.70427801569023]]]);
+
+// -------------------- 0. ROI & CDL 加载 --------------------
+// var roi = /* your ROI here */;
+var cdl = ee.ImageCollection('USDA/NASS/CDL')
+              .filterDate('2024-01-01', '2024-12-31')
+              .first()
+              .select('cropland');
+Map.addLayer(cdl, {}, 'CDL Cropland');
+
+
+// -------------------- 1. 影像加载与SR_B6优选合成 --------------------
+
+var lc09 = ee.ImageCollection('LANDSAT/LC09/C02/T1_L2')
+    .filterDate('2024-05-24', '2024-05-25')
+    .filterBounds(roi);
+
+var lc08 = ee.ImageCollection('LANDSAT/LC09/C02/T1_L2')
+    .filterDate('2024-06-09', '2024-06-10')
+    .filterBounds(roi);
+
+// 应用比例系数
+function applyScaleFactors(image) {
+  var opticalBands = image.select('SR_B.').multiply(0.0000275).add(-0.2);
+  return image.addBands(opticalBands, null, true);
+}
+lc09 = lc09.map(applyScaleFactors);
+lc08 = lc08.map(applyScaleFactors);
+
+// 各自合成
+var image09 = lc09.median().clip(roi);
+var image08 = lc08.median().clip(roi);
+
+// 波段列表
+var bands = ['SR_B1','SR_B2','SR_B3','SR_B4','SR_B5','SR_B6','SR_B7'];
+
+// SR_B6 比较掩码
+var srB6_09 = image09.select('SR_B6');
+var srB6_08 = image08.select('SR_B6');
+var mask09 = srB6_09.lt(srB6_08);
+var mask08 = mask09.not();
+
+// 使用 where() 严格保留SR_B6较小像元所在图像
+var merged = image08.select(bands)  // 默认使用LC08
+                .where(mask09, image09.select(bands))
+                .clip(roi);
+
+
+// -------------------- 2. CIE 色度空间转换 --------------------
+function toCIExy(image) {
+  var R = image.select('SR_B6');  // SWIR1
+  var G = image.select('SR_B5');  // NIR
+  var B = image.select('SR_B4');  // Red
+
+  var X = R.multiply(2.7689).add(G.multiply(1.7517)).add(B.multiply(1.1302));
+  var Y = R.multiply(1.0000).add(G.multiply(4.5907)).add(B.multiply(0.0601));
+  var Z = G.multiply(0.0565).add(B.multiply(5.5943));
+
+  var sum = X.add(Y).add(Z);
+  var x = X.divide(sum).rename('CIE_x');
+  var y = Y.divide(sum).rename('CIE_y');
+  return image.addBands([x, y]);
+}
+var cieImage = toCIExy(merged);
+var cie_x = cieImage.select('CIE_x');
+var cie_y = cieImage.select('CIE_y');
+
+
+// -------------------- 3. TriMask-RVW 先验决策树生成三类伪标签 --------------------
+// 3.1 计算三次曲线决策下界 y_lower（对应论文公式3，基线边界）
+var y_lower = cie_x.pow(3).multiply(282.82119)
+              .subtract(cie_x.pow(2).multiply(227.05549))
+              .add(cie_x.multiply(60.62184))
+              .subtract(5.03751)
+              .rename('y_lower');
+
+// 3.2 三层边界划分
+// 基线x范围
+var xMinBase = 0.235;
+var xMaxBase = 0.346;
+var xRange = xMaxBase - xMinBase;
+
+// 收紧5% → 内边界（Region A 边界）
+var tightenRatio = 0.10;
+var xMinTight = xMinBase + xRange * tightenRatio;
+var xMaxTight = xMaxBase - xRange * tightenRatio;
+var yLowerTight = y_lower.multiply(1 + tightenRatio);
+
+// 放宽10% → 外边界（Region B 外边界）
+var relaxRatio = 0.15;
+var xMinRelax = xMinBase - xRange * relaxRatio;
+var xMaxRelax = xMaxBase + xRange * relaxRatio;
+var yLowerRelax = y_lower.multiply(1 - relaxRatio);
+
+// Region A：内边界以内 → 高置信水稻候选区
+var regionA = cie_x.gte(xMinTight)
+              .and(cie_x.lte(xMaxTight))
+              .and(cie_y.gte(yLowerTight));
+
+// Region B：内边界以外、外边界以内 → 中间缓冲带
+var regionB = cie_x.gte(xMinRelax)
+              .and(cie_x.lte(xMaxRelax))
+              .and(cie_y.gte(yLowerRelax))
+              .and(regionA.not());
+
+// 3.3 多维生理-水文约束交叉验证
+var red = merged.select('SR_B4');
+var nir = merged.select('SR_B5');
+var green = merged.select('SR_B3');
+
+var ndvi = nir.subtract(red).divide(nir.add(red)).rename('NDVI');
+var ndwi = green.subtract(nir).divide(green.add(nir)).rename('NDWI');
+
+var physioConstraint = ndvi.gt(0.00).and(ndvi.lt(0.40));
+var hydroConstraint = ndwi.gt(-0.38).and(ndwi.lt(-0.05));
+var bothConstraints = physioConstraint.and(hydroConstraint);
+
+// 3.4 三类伪标签赋值（按你的规则最终版）
+// 标签定义：0=Non-rice, 1=Rice, 2=Uncertain
+var triMaskRVW = ee.Image(0).rename('TriMask_RVW'); // 默认全为非水稻
+
+// 1. 水稻类：A区双约束都满足 + B区双约束都满足
+var riceMask = regionA.and(bothConstraints)
+                  .or(regionB.and(bothConstraints));
+
+// 2. 不确定类：
+//    - A区：只要双约束没全满足 → 降级为不确定
+//    - B区：满足任意一个约束、但没全满足 → 保持不确定
+var singleConstraint = physioConstraint.or(hydroConstraint); // 满足至少一个约束
+var uncertainMask = regionA.and(bothConstraints.not())
+                       .or(regionB.and(singleConstraint).and(bothConstraints.not()));
+
+triMaskRVW = triMaskRVW.where(riceMask, 1)
+                       .where(uncertainMask, 2);
+                       
+                       
+// -------------------- 4. 可视化与统计输出 --------------------
+var maskVis = {
+  min: 0,
+  max: 2,
+  palette: ['#9e9e9e', '#2e7d32', '#fbc02d']
+};
+
+Map.addLayer(triMaskRVW, maskVis, 'TriMask-RVW 三类伪标签');
+Map.addLayer(ndvi, {min: -1, max: 1, palette: ['#2166ac', '#f7f7f7', '#b2182b']}, 'NDVI', false);
+Map.addLayer(ndwi, {min: -1, max: 1, palette: ['#d73027', '#ffffbf', '#4575b4']}, 'NDWI', false);
+
+print('水稻类别像元数:', triMaskRVW.eq(1).reduceRegion({
+  reducer: ee.Reducer.sum(),
+  geometry: roi,
+  scale: 30,
+  maxPixels: 1e13
+}));
+
+print('不确定类别像元数:', triMaskRVW.eq(2).reduceRegion({
+  reducer: ee.Reducer.sum(),
+  geometry: roi,
+  scale: 30,
+  maxPixels: 1e13
+}));
+
+print('非水稻类别像元数:', triMaskRVW.eq(0).reduceRegion({
+  reducer: ee.Reducer.sum(),
+  geometry: roi,
+  scale: 30,
+  maxPixels: 1e13
+}));
+
+
+
+
+
+
+
+
+// -------------------- 4. 精度评估（你提供的代码，已适配变量） --------------------
+// 最终三值预测标签：0=Non-rice, 1=Rice, 2=Uncertain
+var prediction = triMaskRVW.unmask(0).rename('prediction');
+
+var cdlRice = cdl.eq(3).rename('cdlRice');  // CDL中3为水稻
+var TP = prediction.eq(1).and(cdlRice.eq(1));
+var FP = prediction.eq(1).and(cdlRice.eq(0));
+var TN = prediction.neq(1).and(cdlRice.eq(0));
+var FN = prediction.neq(1).and(cdlRice.eq(1));
+var reducer = ee.Reducer.sum();
+
+var TPcount = TP.reduceRegion({
+  reducer: reducer,
+  geometry: roi,
+  scale: 30,
+  maxPixels: 1e9
+}).get('prediction');
+
+var FPcount = FP.reduceRegion({
+  reducer: reducer,
+  geometry: roi,
+  scale: 30,
+  maxPixels: 1e9
+}).get('prediction');
+
+var TNcount = TN.reduceRegion({
+  reducer: reducer,
+  geometry: roi,
+  scale: 30,
+  maxPixels: 1e9
+}).get('prediction');
+
+var FNcount = FN.reduceRegion({
+  reducer: reducer,
+  geometry: roi,
+  scale: 30,
+  maxPixels: 1e9
+}).get('prediction');
+
+var TPn = ee.Number(TPcount);
+var FPn = ee.Number(FPcount);
+var TNn = ee.Number(TNcount);
+var FNn = ee.Number(FNcount);
+
+// Overall Accuracy
+var OA = TPn.add(TNn).divide(TPn.add(FPn).add(TNn).add(FNn));
+// Precision = TP / (TP + FP)
+var Precision = TPn.divide(TPn.add(FPn));
+// Recall = TP / (TP + FN)
+var Recall = TPn.divide(TPn.add(FNn));
+// F1 = 2 * Precision * Recall / (Precision + Recall)
+var F1 = Precision.multiply(Recall).multiply(2).divide(Precision.add(Recall));
+
+print('=== 水稻类（二分类，仅label=1算预测正例） ===');
+print('TP:', TPn);
+print('FP:', FPn);
+print('TN:', TNn);
+print('FN:', FNn);
+print('Overall Accuracy:', OA);
+print('Precision:', Precision);
+print('Recall:', Recall);
+print('F1 Score:', F1);
+
+// 水稻+不确定 合并为正例的召回率
+var predRiceOrUncertain = prediction.eq(1).or(prediction.eq(2));
+var TP_2 = predRiceOrUncertain.and(cdlRice.eq(1));
+var TP2count = TP_2.reduceRegion({
+  reducer: reducer,
+  geometry: roi,
+  scale: 30,
+  maxPixels: 1e9
+}).get('prediction');
+var totalRiceCount = cdlRice.reduceRegion({
+  reducer: reducer,
+  geometry: roi,
+  scale: 30,
+  maxPixels: 1e9
+}).get('cdlRice');
+var Recall_2 = ee.Number(TP2count).divide(ee.Number(totalRiceCount));
+print('Recall (Rice + Uncertain):', Recall_2);
+
+// 非水稻类（label=0）为正类的评估
+var predNonRice = prediction.eq(0);
+var actualNonRice = cdlRice.eq(0);
+
+var TP0 = predNonRice.and(actualNonRice);
+var FP0 = predNonRice.and(cdlRice.eq(1));
+var TN0 = prediction.neq(0).and(cdlRice.eq(1));
+var FN0 = prediction.neq(0).and(actualNonRice);
+
+var TP0n = TP0.reduceRegion({reducer: reducer, geometry: roi, scale: 30, maxPixels: 1e9}).get('prediction');
+var FP0n = FP0.reduceRegion({reducer: reducer, geometry: roi, scale: 30, maxPixels: 1e9}).get('prediction');
+var TN0n = TN0.reduceRegion({reducer: reducer, geometry: roi, scale: 30, maxPixels: 1e9}).get('prediction');
+var FN0n = FN0.reduceRegion({reducer: reducer, geometry: roi, scale: 30, maxPixels: 1e9}).get('prediction');
+
+TP0n = ee.Number(TP0n);
+FP0n = ee.Number(FP0n);
+TN0n = ee.Number(TN0n);
+FN0n = ee.Number(FN0n);
+
+var OA_0 = TP0n.add(TN0n).divide(TP0n.add(FP0n).add(TN0n).add(FN0n));
+var Precision_0 = TP0n.divide(TP0n.add(FP0n));
+var Recall_0 = TP0n.divide(TP0n.add(FN0n));
+var F1_0 = Precision_0.multiply(Recall_0).multiply(2).divide(Precision_0.add(Recall_0));
+
+print('=== 非水稻类（label=0为正例）评估 ===');
+print('TP (实际0, 预测0):', TP0n);
+print('FP (实际1, 预测0):', FP0n);
+print('TN (实际1, 预测非0):', TN0n);
+print('FN (实际0, 预测非0):', FN0n);
+print('OA_0:', OA_0);
+print('Precision_0 (非水稻):', Precision_0);
+print('Recall_0 (非水稻):', Recall_0);
+print('F1_0 (非水稻):', F1_0);
+
+
+// -------------------- 5. 影像与标签导出 --------------------
+var exportRegion = roi;
+var exportScale = 30;
+var exportCRS = 'EPSG:4326';
+
+// 分波段导出原始影像
+var bandsToExport = ['SR_B2', 'SR_B3', 'SR_B4', 'SR_B5', 'SR_B6'];
+
+
+// 导出CDL真值标签
+Export.image.toDrive({
+  image: cdlRice,
+  description: 'CDL_Rice_GT',
+  folder: 'GEE_Export',
+  fileNamePrefix: 'cdl_rice_gt_2024',
+  region: roi,
+  scale: 30,
+  crs: 'EPSG:4326',
+  maxPixels: 1e13
+});
+
+// 导出TriMask-RVW预测标签（0/1/2三值）
+Export.image.toDrive({
+  image: prediction,
+  description: 'RiceTColour_Label',
+  folder: 'GEE_Export',
+  fileNamePrefix: 'rtc_label_2024',
+  region: roi,
+  scale: 30,
+  crs: 'EPSG:4326',
+  maxPixels: 1e13
+});
+
+
+// -------------------- 6. Satellite Embedding 加载与导出 --------------------
+Map.addLayer(roi, {color: 'red'}, 'ROI');
+Map.setOptions('SATELLITE');
+
+var dataset = ee.ImageCollection('GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL');
+var embedding2024 = dataset
+  .filterDate('2024-01-01', '2024-12-31')
+  .filterBounds(roi)
+  .mosaic()
+  .clip(roi);
+
+// Embedding可视化
+var visParamsEmb = {
+  min: -0.3,
+  max: 0.3,
+  bands: ['A01', 'A16', 'A09']
+};
+Map.addLayer(embedding2024, visParamsEmb, '2024 Embedding');
+
+// 导出Embedding
+Export.image.toDrive({
+  image: embedding2024,
+  description: 'embedding_2024_export',
+  folder: 'GEE_exports',
+  fileNamePrefix: 'embedding_2024',
+  region: roi,
+  scale: 30,
+  crs: 'EPSG:4326',
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF'
+});
+
+// 伪标签图层可视化（补充）
+var maskVis = {
+  min: 0,
+  max: 2,
+  palette: ['#9e9e9e', '#2e7d32', '#fbc02d']
+};
+Map.addLayer(prediction, maskVis, 'TriMask-RVW 最终伪标签');
+
+
+

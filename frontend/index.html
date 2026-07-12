@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GeoAI Rice Mapping - 水稻遥感智能制图系统</title>
+
+    <!-- Leaflet -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.css" />
+    <!-- Leaflet Measure -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet.fullscreen@1.6.0/Control.FullScreen.css" />
+
+    <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+    <!-- ==================== 全屏地图 ==================== -->
+    <div id="map"></div>
+
+    <!-- ==================== 顶部导航栏 (浮动) ==================== -->
+    <header class="top-bar">
+        <div class="top-bar-left">
+            <span class="logo-icon">🌾</span>
+            <div class="title-block">
+                <h1>GeoAI Rice Mapping</h1>
+                <p>GEE Satellite Embedding + UNet 水稻遥感制图</p>
+            </div>
+        </div>
+        <div class="top-bar-right">
+            <span id="statusIndicator" class="status-badge status-ready">● 就绪</span>
+        </div>
+    </header>
+
+    <!-- ==================== 左侧浮动面板 ==================== -->
+    <div class="side-panel" id="sidePanel">
+        <!-- 面板头 (可折叠) -->
+        <div class="panel-header" id="panelToggle">
+            <span class="panel-header-title">控制面板</span>
+            <span class="panel-toggle-icon" id="toggleIcon">◀</span>
+        </div>
+
+        <div class="panel-body" id="panelBody">
+            <!-- Tab 切换 -->
+            <div class="tab-bar">
+                <button class="tab-btn active" data-tab="roi">ROI绘制</button>
+                <button class="tab-btn" data-tab="predict">预测设置</button>
+                <button class="tab-btn" data-tab="layers">图层管理</button>
+            </div>
+
+            <!-- ===== Tab 1: ROI绘制 ===== -->
+            <div class="tab-content active" id="tab-roi">
+                <div class="section">
+                    <h3>绘制研究区域</h3>
+                    <p class="section-desc">在地图上框选目标区域</p>
+                    <div class="btn-grid">
+                        <button id="drawRectangle" class="tool-btn">
+                            <span class="tool-icon">▭</span>
+                            <span>矩形</span>
+                        </button>
+                        <button id="drawPolygon" class="tool-btn">
+                            <span class="tool-icon">⬠</span>
+                            <span>多边形</span>
+                        </button>
+                        <button id="clearDrawing" class="tool-btn tool-btn-danger">
+                            <span class="tool-icon">✕</span>
+                            <span>清除</span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="section" id="roiSection" style="display:none;">
+                    <h3>区域信息</h3>
+                    <div id="roiInfo" class="info-grid"></div>
+                </div>
+            </div>
+
+            <!-- ===== Tab 2: 预测设置 ===== -->
+            <div class="tab-content" id="tab-predict">
+                <div class="section">
+                    <h3>参数设置</h3>
+                    <div class="form-group">
+                        <label>数据年份</label>
+                        <select id="yearSelect" class="form-select">
+                            <option value="2024" selected>2024</option>
+                            <option value="2023">2023</option>
+                            <option value="2022">2022</option>
+                            <option value="2021">2021</option>
+                            <option value="2020">2020</option>
+                            <option value="2019">2019</option>
+                            <option value="2018">2018</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>概率阈值: <span id="thresholdValue" class="value-tag">0.50</span></label>
+                        <input type="range" id="thresholdSlider" min="0.1" max="0.9" step="0.05" value="0.5" class="form-slider" />
+                        <div class="slider-labels">
+                            <span>低</span><span>高</span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="section">
+                    <button id="predictBtn" class="btn-primary" disabled>
+                        <span>🚀</span> 开始预测
+                    </button>
+                    <p id="predictHint" class="hint-text">请先绘制ROI区域</p>
+                </div>
+
+                <div class="section" id="resultSection" style="display:none;">
+                    <h3>预测结果</h3>
+                    <div id="resultContent" class="result-grid"></div>
+                </div>
+            </div>
+
+            <!-- ===== Tab 3: 图层管理 ===== -->
+            <div class="tab-content" id="tab-layers">
+                <div class="section">
+                    <h3>底图</h3>
+                    <div class="layer-list">
+                        <label class="layer-item">
+                            <input type="radio" name="basemap" value="satellite" checked>
+                            <span class="layer-name">卫星影像</span>
+                        </label>
+                        <label class="layer-item">
+                            <input type="radio" name="basemap" value="street">
+                            <span class="layer-name">街道地图</span>
+                        </label>
+                        <label class="layer-item">
+                            <input type="radio" name="basemap" value="terrain">
+                            <span class="layer-name">地形图</span>
+                        </label>
+                    </div>
+                </div>
+
+                <div class="section">
+                    <h3>叠加图层</h3>
+                    <div class="layer-list" id="overlayList">
+                        <div class="layer-item-empty">暂无预测结果</div>
+                    </div>
+                </div>
+
+                <div class="section" id="opacitySection" style="display:none;">
+                    <h3>透明度</h3>
+                    <div class="form-group">
+                        <label>预测图层: <span id="opacityValue" class="value-tag">70%</span></label>
+                        <input type="range" id="opacitySlider" min="0" max="100" value="70" class="form-slider" />
+                    </div>
+                </div>
+
+                <div class="section">
+                    <h3>图例</h3>
+                    <div class="legend-box">
+                        <div class="legend-row">
+                            <span class="legend-swatch" style="background:rgba(46,125,50,0.85);"></span>
+                            <span>水稻 (高概率)</span>
+                        </div>
+                        <div class="legend-row">
+                            <span class="legend-swatch" style="background:rgba(129,199,132,0.5);"></span>
+                            <span>可能水稻 (中概率)</span>
+                        </div>
+                        <div class="legend-row">
+                            <span class="legend-swatch" style="background:transparent;border:1px dashed #888;"></span>
+                            <span>非水稻</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== 底部状态栏 ==================== -->
+    <div class="bottom-bar">
+        <div class="coord-display">
+            <span class="coord-label">经度:</span>
+            <span id="lngDisplay">-</span>
+            <span class="coord-sep">|</span>
+            <span class="coord-label">纬度:</span>
+            <span id="latDisplay">-</span>
+            <span class="coord-sep">|</span>
+            <span class="coord-label">缩放:</span>
+            <span id="zoomDisplay">-</span>
+        </div>
+        <div class="scale-info">
+            <span id="scaleDisplay">-</span>
+        </div>
+    </div>
+
+    <!-- ==================== 加载遮罩 ==================== -->
+    <div id="loadingOverlay" class="loading-overlay" style="display:none;">
+        <div class="loading-card">
+            <div class="loading-spinner"></div>
+            <p id="loadingText">正在处理...</p>
+            <p id="loadingSubtext" class="loading-subtext"></p>
+        </div>
+    </div>
+
+    <!-- ==================== JavaScript ==================== -->
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
+    <script src="https://unpkg.com/leaflet.fullscreen@1.6.0/Control.FullScreen.js"></script>
+    <script src="js/app.js"></script>
+</body>
+</html>

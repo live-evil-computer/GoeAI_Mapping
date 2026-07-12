@@ -1,0 +1,26 @@
+# GeoAI Rice Mapping - Backend Dependencies
+# FastAPI 后端
+fastapi
+uvicorn[standard]
+python-multipart
+pydantic
+python-dotenv
+
+# Google Earth Engine
+earthengine-api
+
+# 深度学习 (CPU版本，无需torchvision)
+torch
+
+# 遥感数据处理
+rasterio
+numpy
+
+# 图像处理
+Pillow
+
+# HTTP请求 (GEE备选下载方案)
+requests
+
+# 进度条
+tqdm
