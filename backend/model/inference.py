@@ -59,6 +59,7 @@ def run_inference(model, image_array, patch_size=None, stride=None, device=None)
         device = InferenceConfig.DEVICE
 
     c, h, w = image_array.shape
+    orig_h, orig_w = h, w  # 记录原始尺寸，用于最终裁剪
 
     # 处理影像小于patch_size的情况
     if h < patch_size or w < patch_size:
@@ -103,6 +104,9 @@ def run_inference(model, image_array, patch_size=None, stride=None, device=None)
     # 处理重叠区域: 取平均
     count_map[count_map == 0] = 1
     prob_map = prob_map / count_map
+
+    # 裁剪到原始尺寸 (去除padding，保证与输入影像和边界精确对齐)
+    prob_map = prob_map[:orig_h, :orig_w]
 
     return prob_map
 
