@@ -19,12 +19,15 @@ let baseLayers = {};
 let currentBaseLayer = null;
 let drawHandler = null;
 let searchMarker = null;
+let currentTaskId = null;  // fetch-imagery 返回的 task_id，用于 predict-from-task
+let hasPredicted = false;  // 是否已执行预测 (用于阈值调整)
+let currentViewMode = 'heatmap';  // 'heatmap' 或 'binary'
 
 // ==================== 初始化地图 ====================
 function initMap() {
     map = L.map('map', {
-        center: [35, 110],
-        zoom: 4,
+        center: [39.2, -122.0],
+        zoom: 12,
         zoomControl: false,
         worldCopyJump: true,
         minZoom: 2,
@@ -234,9 +237,10 @@ function initDrawTools() {
         updateROIInfo(geojson);
 
         document.getElementById('fetchEmbBtn').disabled = false;
-        document.getElementById('predictBtn').disabled = false;
-        document.getElementById('predictHint').textContent = 'ROI已选定，可获取影像或预测';
-        document.getElementById('predictHint').style.color = '#2e7d32';
+        document.getElementById('predictBtn').disabled = true;
+        currentTaskId = null;
+        document.getElementById('predictHint').textContent = 'ROI已选定，请先下载影像';
+        document.getElementById('predictHint').style.color = '#aaa';
 
         // 展开"操作"分区
         expandSection('actions');
@@ -263,6 +267,10 @@ function clearDrawing() {
     document.getElementById('roiSection').style.display = 'none';
     document.getElementById('fetchEmbBtn').disabled = true;
     document.getElementById('predictBtn').disabled = true;
+    currentTaskId = null;
+    hasPredicted = false;
+    currentViewMode = 'heatmap';
+    setViewMode('heatmap');
     document.getElementById('predictHint').textContent = '请先绘制 ROI 区域';
     document.getElementById('predictHint').style.color = '#aaa';
     // 隐藏结果分区和透明度分区
@@ -357,12 +365,96 @@ function initOpacitySlider() {
 function initThresholdSlider() {
     const slider = document.getElementById('thresholdSlider');
     const display = document.getElementById('thresholdValue');
+    // 拖动时仅更新显示值
     slider.addEventListener('input', function() {
         display.textContent = parseFloat(this.value).toFixed(2);
     });
+    // 松开后触发阈值重新分类 (仅在已预测时)
+    slider.addEventListener('change', function() {
+        if (hasPredicted && currentTaskId) {
+            // 阈值改变后自动切换到二元分类视图
+            setViewMode('binary');
+            applyThreshold('binary');
+        }
+    });
 }
 
-// ==================== 获取Embedding影像 ====================
+// ==================== 视图模式切换 ====================
+function initViewModeToggle() {
+    document.getElementById('viewHeatmapBtn').addEventListener('click', function() {
+        if (!hasPredicted) return;
+        setViewMode('heatmap');
+        applyThreshold('heatmap');
+    });
+    document.getElementById('viewBinaryBtn').addEventListener('click', function() {
+        if (!hasPredicted) return;
+        setViewMode('binary');
+        applyThreshold('binary');
+    });
+}
+
+function setViewMode(mode) {
+    currentViewMode = mode;
+    document.getElementById('viewHeatmapBtn').classList.toggle('active', mode === 'heatmap');
+    document.getElementById('viewBinaryBtn').classList.toggle('active', mode === 'binary');
+}
+
+// ==================== 应用阈值 (无需重新推理) ====================
+async function applyThreshold(mode) {
+    if (!currentTaskId) return;
+    const threshold = parseFloat(document.getElementById('thresholdSlider').value);
+
+    showLoading(mode === 'heatmap' ? '生成热力图...' : '应用阈值分类...', `阈值: ${threshold.toFixed(2)}`);
+    setStatus('working', '更新中...');
+
+    try {
+        const response = await fetch(`${API_BASE}/api/threshold-from-task`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                task_id: currentTaskId,
+                threshold: threshold,
+                mode: mode
+            })
+        });
+
+        if (!response.ok) {
+            const err = await response.json().catch(() => ({}));
+            throw new Error(err.detail || `HTTP ${response.status}`);
+        }
+
+        const result = await response.json();
+        if (result.status === 'success') {
+            // 更新预测图层 (不重置 embedding)
+            if (predictionLayer) map.removeLayer(predictionLayer);
+            if (result.prediction_image && result.bounds) {
+                const imageUrl = `data:image/png;base64,${result.prediction_image}`;
+                const bounds = [
+                    [result.bounds.south, result.bounds.west],
+                    [result.bounds.north, result.bounds.east]
+                ];
+                const opacityVal = parseInt(document.getElementById('opacitySlider').value) / 100;
+                predictionLayer = L.imageOverlay(imageUrl, bounds, {
+                    opacity: opacityVal,
+                    interactive: false
+                }).addTo(map);
+                predictionLayer.bringToFront();
+            }
+            // 更新统计
+            updateResultStats(result);
+            setStatus('success', mode === 'heatmap' ? '热力图' : `阈值 ${threshold.toFixed(2)}`);
+        } else {
+            throw new Error(result.message || '更新失败');
+        }
+    } catch (error) {
+        console.error('Apply threshold error:', error);
+        setStatus('error', '更新失败');
+    } finally {
+        hideLoading();
+    }
+}
+
+// ==================== 下载64波段影像 ====================
 async function fetchEmbedding() {
     if (!currentROI) return;
 
@@ -373,11 +465,19 @@ async function fetchEmbedding() {
         year: year
     };
 
-    showLoading('正在获取 Satellite Embedding...', '从 GEE 下载 RGB 波段 (A01/A16/A09)');
-    setStatus('working', '获取影像中...');
+    showLoading('正在下载 64 波段影像...', '从 GEE 获取完整 Satellite Embedding (较慢，请耐心等待)');
+    setStatus('working', '下载影像中...');
+
+    // 重置预测状态
+    currentTaskId = null;
+    hasPredicted = false;
+    currentViewMode = 'heatmap';
+    setViewMode('heatmap');
+    document.getElementById('predictBtn').disabled = true;
+    if (predictionLayer) { map.removeLayer(predictionLayer); predictionLayer = null; }
 
     try {
-        const response = await fetch(`${API_BASE}/api/fetch-embedding-preview`, {
+        const response = await fetch(`${API_BASE}/api/fetch-imagery`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(requestBody)
@@ -392,16 +492,20 @@ async function fetchEmbedding() {
 
         const result = await response.json();
 
-        if (result.status === 'success') {
+        if (result.status === 'success' && result.task_id) {
+            currentTaskId = result.task_id;
             displayEmbeddingResult(result);
-            setStatus('success', '影像获取完成');
+            document.getElementById('predictBtn').disabled = false;
+            document.getElementById('predictHint').textContent = '影像已下载，可开始预测';
+            document.getElementById('predictHint').style.color = '#2e7d32';
+            setStatus('success', '影像下载完成');
         } else {
-            throw new Error(result.message || '获取失败');
+            throw new Error(result.message || '下载失败');
         }
     } catch (error) {
-        console.error('Fetch embedding error:', error);
-        setStatus('error', '获取失败');
-        alert(`获取影像失败: ${error.message}`);
+        console.error('Fetch imagery error:', error);
+        setStatus('error', '下载失败');
+        alert(`下载影像失败: ${error.message}`);
     } finally {
         hideLoading();
     }
@@ -409,21 +513,23 @@ async function fetchEmbedding() {
 
 // ==================== 预测 ====================
 async function runPrediction() {
-    if (!currentROI) return;
+    if (!currentROI || !currentTaskId) {
+        alert('请先下载影像');
+        return;
+    }
 
-    const year = parseInt(document.getElementById('yearSelect').value);
     const threshold = parseFloat(document.getElementById('thresholdSlider').value);
 
     const requestBody = {
-        geojson: { type: currentROI.type, coordinates: currentROI.coordinates },
-        year: year
+        task_id: currentTaskId,
+        threshold: threshold
     };
 
-    showLoading('正在获取 GEE 卫星数据...', '从 Satellite Embedding V1 下载完整 64 波段');
-    setStatus('working', '处理中...');
+    showLoading('正在进行模型推理...', 'UNet 水稻分类预测中');
+    setStatus('working', '预测中...');
 
     try {
-        const response = await fetch(`${API_BASE}/api/predict`, {
+        const response = await fetch(`${API_BASE}/api/predict-from-task`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(requestBody)
@@ -434,11 +540,12 @@ async function runPrediction() {
             throw new Error(err.detail || `HTTP ${response.status}`);
         }
 
-        updateLoading('正在进行模型推理...', 'UNet 水稻分类预测中');
-
         const result = await response.json();
 
         if (result.status === 'success') {
+            hasPredicted = true;
+            currentViewMode = 'heatmap';
+            setViewMode('heatmap');
             displayPredictionResult(result);
             setStatus('success', '预测完成');
         } else {
@@ -495,7 +602,7 @@ function displayPredictionResult(result) {
         }).addTo(map);
     }
 
-    // 显示预测图层
+    // 显示预测图层 (热力图)
     if (predictionLayer) map.removeLayer(predictionLayer);
 
     if (result.prediction_image && result.bounds) {
@@ -521,21 +628,31 @@ function displayPredictionResult(result) {
 
     // 显示预测结果分区
     const section = document.getElementById('resultSection');
-    const content = document.getElementById('resultContent');
     section.classList.remove('collapsible-hidden');
     section.classList.remove('collapsed');
 
+    updateResultStats(result);
+}
+
+// ==================== 更新结果统计 ====================
+function updateResultStats(result) {
+    const content = document.getElementById('resultContent');
     let html = '';
     if (result.stats) {
         const s = result.stats;
+        const threshold = parseFloat(document.getElementById('thresholdSlider').value);
         html += `<div class="result-row"><span class="label">水稻像元</span><span class="val">${s.rice_pixels.toLocaleString()}</span></div>`;
         html += `<div class="result-row"><span class="label">总像元</span><span class="val">${s.total_pixels.toLocaleString()}</span></div>`;
         html += `<div class="result-row"><span class="label">水稻占比</span><span class="val highlight">${(s.rice_ratio * 100).toFixed(2)}%</span></div>`;
         html += `<div class="result-row"><span class="label">水稻面积</span><span class="val highlight">${s.rice_area_km2} km²</span></div>`;
+        html += `<div class="result-row"><span class="label">阈值</span><span class="val">${threshold.toFixed(2)}</span></div>`;
+        html += `<div class="result-row"><span class="label">概率范围</span><span class="val">${((s.min_probability||0)*100).toFixed(1)}% ~ ${((s.max_probability||0)*100).toFixed(1)}%</span></div>`;
         html += `<div class="result-row"><span class="label">平均概率</span><span class="val">${(s.mean_probability * 100).toFixed(1)}%</span></div>`;
     }
     if (result.shape) {
-        html += `<div class="result-row"><span class="label">影像尺寸</span><span class="val">${result.shape[1]}×${result.shape[2]}</span></div>`;
+        const sz = result.shape;
+        const sizeStr = sz.length === 3 ? `${sz[1]}×${sz[2]}` : `${sz[0]}×${sz[1]}`;
+        html += `<div class="result-row"><span class="label">影像尺寸</span><span class="val">${sizeStr}</span></div>`;
     }
     if (result.message) {
         html += `<div class="result-message">${result.message}</div>`;
@@ -561,11 +678,17 @@ function updateLayerPanel() {
     }
 
     if (predictionLayer) {
+        const predDesc = currentViewMode === 'heatmap'
+            ? '概率热力图 (蓝→红)'
+            : '绿色 = 水稻区域';
+        const predName = currentViewMode === 'heatmap'
+            ? '🌡️ 概率热力图'
+            : '🌾 水稻预测结果';
         html += `
             <label class="layer-item">
                 <input type="checkbox" id="togglePrediction" checked>
-                <span class="layer-name">🌾 水稻预测结果</span>
-                <span class="layer-desc">绿色 = 水稻区域</span>
+                <span class="layer-name">${predName}</span>
+                <span class="layer-desc">${predDesc}</span>
             </label>
         `;
     }
@@ -653,6 +776,7 @@ document.addEventListener('DOMContentLoaded', function() {
     initBasemapSwitch();
     initOpacitySlider();
     initThresholdSlider();
+    initViewModeToggle();
 
     document.getElementById('fetchEmbBtn').addEventListener('click', fetchEmbedding);
     document.getElementById('predictBtn').addEventListener('click', runPrediction);

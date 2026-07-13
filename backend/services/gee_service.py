@@ -109,10 +109,16 @@ def download_patch(patch: PatchInfo) -> np.ndarray:
     arr = np.load(io.BytesIO(pixel_data))
 
     # computePixels NPY返回结构化数组 (H, W)，每个字段为一个波段
+    # 显式按 band_names (A00-A63) 顺序 stack，保证与训练数据波段顺序一致
     if arr.dtype.names is not None:
-        field_names = arr.dtype.names
+        returned_fields = set(arr.dtype.names)
+        missing = set(band_names) - returned_fields
+        if missing:
+            raise RuntimeError(
+                f"GEE返回波段缺失: {missing} (请求: {band_names[:3]}..., 返回: {list(returned_fields)[:3]}...)"
+            )
         arr = np.stack(
-            [arr[f] for f in field_names], axis=0
+            [arr[name] for name in band_names], axis=0
         ).astype(np.float32)  # (C, H, W)
     else:
         arr = arr.astype(np.float32)
@@ -217,10 +223,9 @@ def fetch_embedding_rgb(
 
     arr = np.load(io.BytesIO(pixel_data))
 
-    # 结构化数组 (H, W) 转为 (C, H, W)
+    # 结构化数组 (H, W) 转为 (C, H, W)，显式按请求的 bands 顺序
     if arr.dtype.names is not None:
-        field_names = arr.dtype.names
-        arr = np.stack([arr[f] for f in field_names], axis=0).astype(np.float32)
+        arr = np.stack([arr[name] for name in bands], axis=0).astype(np.float32)
     else:
         arr = arr.astype(np.float32)
         if arr.ndim == 3 and arr.shape[-1] == len(bands):
@@ -294,15 +299,12 @@ def fetch_embedding_imagery(geojson: Dict, year: int = 2024) -> Dict:
     else:
         logger.info("All patches cached, using local data")
 
-    # 拼接patches并裁剪到ROI
-    image_array = cache.assemble_patches(cached_patches, (west, south, east, north))
+    # 拼接patches并裁剪到ROI (返回与像素精确对齐的实际地理边界，避免叠加位移)
+    image_array, actual_bounds = cache.assemble_patches(cached_patches, (west, south, east, north))
 
     result = {
         'image_array': image_array,
-        'bounds': {
-            'west': west, 'south': south,
-            'east': east, 'north': north
-        },
+        'bounds': actual_bounds,
         'shape': image_array.shape,
         'scale': InferenceConfig.EMBEDDING_SCALE,
     }

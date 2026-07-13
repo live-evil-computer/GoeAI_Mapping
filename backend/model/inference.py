@@ -44,8 +44,8 @@ def run_inference(model, image_array, patch_size=None, stride=None, device=None)
     Args:
         model: 加载好的UNet模型
         image_array: numpy数组, shape=(C, H, W), float32
-        patch_size: 滑动窗口大小 (默认512)
-        stride: 滑动步长 (默认256)
+        patch_size: 滑动窗口大小 (默认256)
+        stride: 滑动步长 (默认128)
         device: 推理设备
 
     Returns:
@@ -74,14 +74,27 @@ def run_inference(model, image_array, patch_size=None, stride=None, device=None)
     prob_map = np.zeros((h, w), dtype=np.float32)
     count_map = np.zeros((h, w), dtype=np.uint16)
 
+    # 计算滑动窗口起始位置，确保覆盖到右下边缘
+    def _calc_starts(size, p_size, s):
+        if size <= p_size:
+            return [0]
+        starts = list(range(0, size - p_size + 1, s))
+        if starts[-1] != size - p_size:
+            starts.append(size - p_size)
+        return starts
+
+    row_starts = _calc_starts(h, patch_size, stride)
+    col_starts = _calc_starts(w, patch_size, stride)
+
     model.eval()
     with torch.no_grad():
-        for r in tqdm(range(0, h - patch_size + 1, stride), desc="Inference", leave=False):
-            for col in range(0, w - patch_size + 1, stride):
+        for r in tqdm(row_starts, desc="Inference", leave=False):
+            for col in col_starts:
                 img_patch = image_array[:, r:r + patch_size, col:col + patch_size]
                 tensor = torch.from_numpy(img_patch).unsqueeze(0).to(device)
 
-                pred = torch.softmax(model(tensor), dim=1)[:, 1, :, :]
+                # 模型用 BCEWithLogitsLoss 训练，输出 logit，需用 sigmoid 转概率
+                pred = torch.sigmoid(model(tensor)[:, 1, :, :])
                 pred_np = pred.cpu().numpy().squeeze()
 
                 prob_map[r:r + patch_size, col:col + patch_size] += pred_np

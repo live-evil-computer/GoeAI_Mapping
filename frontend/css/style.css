@@ -293,6 +293,14 @@ html, body {
     color: #c62828;
 }
 
+.tool-btn-sm {
+    padding: 6px 8px;
+    font-size: 11px;
+    flex-direction: row;
+    justify-content: center;
+    gap: 4px;
+}
+
 .tool-icon { font-size: 16px; }
 
 /* ==================== ROI 信息 ==================== */

@@ -26,7 +26,10 @@ from fastapi.responses import HTMLResponse, JSONResponse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from services.gee_service import fetch_embedding_imagery, initialize_gee
-from services.prediction_service import predict_rice, get_model, fetch_embedding_preview
+from services.prediction_service import (
+    predict_rice, get_model, fetch_embedding_preview,
+    download_imagery, predict_from_array, threshold_from_prob_map
+)
 from services.cache_service import PatchCache
 
 # ==================== 日志配置 ====================
@@ -76,6 +79,8 @@ class StatsResponse(BaseModel):
     rice_ratio: float
     rice_area_km2: float
     mean_probability: float
+    max_probability: Optional[float] = None
+    min_probability: Optional[float] = None
 
 
 class PredictResponse(BaseModel):
@@ -90,9 +95,22 @@ class PredictResponse(BaseModel):
 
 class FetchImageryResponse(BaseModel):
     status: str
+    task_id: Optional[str] = None
+    embedding_image: Optional[str] = None
     shape: Optional[List[int]] = None
     bounds: Optional[Dict[str, float]] = None
     message: str
+
+
+class PredictFromTaskRequest(BaseModel):
+    task_id: str = Field(..., description="download-imagery 返回的 task_id")
+    threshold: Optional[float] = Field(None, description="概率阈值，默认0.5", ge=0.1, le=0.9)
+
+
+class ThresholdFromTaskRequest(BaseModel):
+    task_id: str = Field(..., description="predict-from-task 返回的 task_id (需已预测)")
+    threshold: float = Field(..., description="新的概率阈值", ge=0.05, le=0.95)
+    mode: Optional[str] = Field('binary', description="'binary' 二元分类图 / 'heatmap' 热力图")
 
 
 # ==================== 临时存储 (生产环境应使用GCS) ====================
@@ -132,8 +150,8 @@ async def health_check():
 @app.post("/api/fetch-imagery", response_model=FetchImageryResponse)
 async def api_fetch_imagery(request: FetchImageryRequest):
     """
-    API端点 1: GEE数据获取
-    接收ROI坐标，从GEE获取Satellite Embedding V1影像数据
+    API端点: 下载64波段 Satellite Embedding 影像 + 生成RGB预览
+    下载完成后返回 task_id，前端可用该 task_id 调用 /api/predict-from-task 执行预测
     """
     try:
         geojson_dict = {
@@ -141,7 +159,10 @@ async def api_fetch_imagery(request: FetchImageryRequest):
             "coordinates": request.geojson.coordinates
         }
 
-        result = fetch_embedding_imagery(geojson_dict, request.year)
+        result = download_imagery(geojson_dict, request.year)
+
+        if result['status'] != 'success':
+            raise HTTPException(status_code=500, detail=result.get('message', '下载失败'))
 
         # 存储到临时存储 (生产环境应使用GCS)
         task_id = str(uuid.uuid4())
@@ -154,11 +175,15 @@ async def api_fetch_imagery(request: FetchImageryRequest):
 
         return FetchImageryResponse(
             status="success",
+            task_id=task_id,
+            embedding_image=result['embedding_image'],
             shape=list(result['shape']),
             bounds=result['bounds'],
-            message=f"影像获取成功: {result['shape'][1]}x{result['shape'][2]} 像元, 64波段. task_id={task_id}"
+            message=result['message']
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Fetch imagery failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -217,6 +242,76 @@ async def api_predict(request: PredictRequest):
 
     except Exception as e:
         logger.error(f"Prediction failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/predict-from-task", response_model=PredictResponse)
+async def api_predict_from_task(request: PredictFromTaskRequest):
+    """
+    API端点: 基于已下载的影像(task_id)执行预测
+    需先调用 /api/fetch-imagery 获取 task_id
+    返回热力图 (jet 色彩) 展示完整概率分布，prob_map 缓存到 task_id 供后续阈值调整
+    """
+    if request.task_id not in _temp_storage:
+        raise HTTPException(status_code=404, detail=f"task_id {request.task_id} 不存在或已过期，请重新获取影像")
+
+    stored = _temp_storage[request.task_id]
+    try:
+        logger.info(f"Predict from task {request.task_id}, shape={stored['shape']}")
+        pred_result = predict_from_array(
+            stored['image_array'], stored['bounds'], stored['scale'],
+            threshold=request.threshold
+        )
+
+        # 缓存 prob_map 供后续阈值调整使用 (无需重新推理)
+        _temp_storage[request.task_id]['prob_map'] = pred_result['prob_map']
+
+        return PredictResponse(
+            status="success",
+            prediction_image=pred_result['prediction_image'],
+            embedding_image=None,
+            bounds=pred_result['bounds'],
+            shape=list(stored['image_array'].shape),
+            stats=pred_result['stats'],
+            message=pred_result['message']
+        )
+
+    except Exception as e:
+        logger.error(f"Predict from task failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/threshold-from-task", response_model=PredictResponse)
+async def api_threshold_from_task(request: ThresholdFromTaskRequest):
+    """
+    API端点: 基于已缓存的 prob_map + 新阈值，重新生成可视化 + 统计 (无需重新推理)
+    需先调用 /api/predict-from-task 执行预测 (prob_map 被缓存)
+    """
+    if request.task_id not in _temp_storage:
+        raise HTTPException(status_code=404, detail=f"task_id {request.task_id} 不存在或已过期")
+
+    stored = _temp_storage[request.task_id]
+    if 'prob_map' not in stored:
+        raise HTTPException(status_code=400, detail=f"task_id {request.task_id} 尚未执行预测，请先调用 /api/predict-from-task")
+
+    try:
+        result = threshold_from_prob_map(
+            stored['prob_map'], stored['bounds'], stored['scale'],
+            threshold=request.threshold, mode=request.mode
+        )
+
+        return PredictResponse(
+            status="success",
+            prediction_image=result['prediction_image'],
+            embedding_image=None,
+            bounds=result['bounds'],
+            shape=list(stored['prob_map'].shape),
+            stats=result['stats'],
+            message=result['message']
+        )
+
+    except Exception as e:
+        logger.error(f"Threshold from task failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -325,7 +420,7 @@ if __name__ == '__main__':
     import uvicorn
     uvicorn.run(
         "main:app",
-        host="0.0.0.0",
+        host="127.0.0.1",
         port=8000,
         reload=True,
         log_level="info"

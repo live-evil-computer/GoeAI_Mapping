@@ -10,7 +10,7 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.css" />
     <link rel="stylesheet" href="https://unpkg.com/leaflet.fullscreen@1.6.0/Control.FullScreen.css" />
 
-    <link rel="stylesheet" href="css/style.css?v=3" />
+    <link rel="stylesheet" href="css/style.css?v=5" />
 </head>
 <body>
     <!-- ==================== 全屏地图 ==================== -->
@@ -31,7 +31,7 @@
 
         <div class="search-box">
             <span class="search-icon">🔍</span>
-            <input type="text" id="geoSearchInput" placeholder="搜索地点，例如：三江平原、黑龙江..." />
+            <input type="text" id="geoSearchInput" placeholder="搜索地点，例如：Sacramento Valley, Colusa..." />
             <button id="geoSearchBtn" title="搜索">→</button>
         </div>
 
@@ -99,6 +99,7 @@
                     <div class="slider-labels">
                         <span>低</span><span>高</span>
                     </div>
+                    <p id="thresholdHint" class="hint-text" style="margin-top:4px;font-size:11px;color:#888;">预测后拖动阈值可重新分类</p>
                 </div>
             </div>
         </div>
@@ -112,7 +113,7 @@
             </div>
             <div class="section-body">
                 <button id="fetchEmbBtn" class="btn-secondary" disabled>
-                    <span>🛰️</span> 获取影像
+                    <span>🛰️</span> 下载影像
                 </button>
                 <button id="predictBtn" class="btn-primary" disabled>
                     <span>🚀</span> 开始预测
@@ -129,6 +130,10 @@
                 <span class="section-toggle">▼</span>
             </div>
             <div class="section-body">
+                <div class="view-mode-row" style="display:flex;gap:6px;margin-bottom:8px;">
+                    <button id="viewHeatmapBtn" class="tool-btn tool-btn-sm active" style="flex:1;">🌡️ 概率热力图</button>
+                    <button id="viewBinaryBtn" class="tool-btn tool-btn-sm" style="flex:1;">🌾 阈值分类</button>
+                </div>
                 <div id="resultContent" class="result-grid"></div>
             </div>
         </div>
@@ -206,20 +211,16 @@
             <div class="section-body">
                 <div class="legend-box">
                     <div class="legend-row">
-                        <span class="legend-swatch" style="background:linear-gradient(90deg,#000,#f00,#ff0,#fff);"></span>
-                        <span>Embedding RGB</span>
+                        <span class="legend-swatch" style="background:linear-gradient(90deg,#00008f,#00ffff,#00ff00,#ffff00,#ff0000);"></span>
+                        <span>概率热力图 (低→高)</span>
                     </div>
                     <div class="legend-row">
                         <span class="legend-swatch" style="background:rgba(46,125,50,0.85);"></span>
-                        <span>水稻 (高概率)</span>
-                    </div>
-                    <div class="legend-row">
-                        <span class="legend-swatch" style="background:rgba(129,199,132,0.5);"></span>
-                        <span>可能水稻</span>
+                        <span>水稻 (≥阈值)</span>
                     </div>
                     <div class="legend-row">
                         <span class="legend-swatch" style="background:transparent;border:1px dashed #888;"></span>
-                        <span>非水稻</span>
+                        <span>非水稻 (&lt;阈值)</span>
                     </div>
                 </div>
             </div>
@@ -259,6 +260,6 @@
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
     <script src="https://unpkg.com/leaflet.fullscreen@1.6.0/Control.FullScreen.js"></script>
-    <script src="js/app.js?v=3"></script>
+    <script src="js/app.js?v=6"></script>
 </body>
 </html>

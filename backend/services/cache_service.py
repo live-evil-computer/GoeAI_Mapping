@@ -270,7 +270,7 @@ class PatchCache:
         self,
         patches: List[PatchInfo],
         roi_bounds: Tuple[float, float, float, float]
-    ) -> np.ndarray:
+    ) -> Tuple[np.ndarray, Dict]:
         """
         将多个patches拼接为覆盖ROI的完整影像
 
@@ -279,7 +279,9 @@ class PatchCache:
             roi_bounds: (west, south, east, north)
 
         Returns:
-            numpy数组, shape=(64, H, W), float32
+            (roi_array, actual_bounds): 裁剪后的数组 和 实际地理边界
+            roi_array: numpy数组, shape=(64, H, W), float32
+            actual_bounds: {'west','south','east','north'} 裁剪后图像的真实地理边界
         """
         roi_west, roi_south, roi_east, roi_north = roi_bounds
 
@@ -329,8 +331,20 @@ class PatchCache:
 
         roi_array = full_array[:, top_px:bottom_px, left_px:right_px]
 
-        logger.info(f"Assembled {len(patches)} patches → ROI shape: {roi_array.shape}")
-        return roi_array
+        # 计算裁剪后图像的实际地理边界 (与像素精确对齐，避免叠加位移)
+        grid_west = PatchGrid.col_to_west(col_start)
+        grid_north = PatchGrid.row_to_south(row_start) + InferenceConfig.PATCH_DEG
+        actual_bounds = {
+            'west': grid_west + left_px * pixel_deg,
+            'east': grid_west + right_px * pixel_deg,
+            'north': grid_north - top_px * pixel_deg,
+            'south': grid_north - bottom_px * pixel_deg,
+        }
+
+        logger.info(f"Assembled {len(patches)} patches → ROI shape: {roi_array.shape}, "
+                     f"bounds: ({actual_bounds['west']:.6f},{actual_bounds['south']:.6f} - "
+                     f"{actual_bounds['east']:.6f},{actual_bounds['north']:.6f})")
+        return roi_array, actual_bounds
 
     def get_stats(self) -> Dict:
         """获取缓存统计信息"""
