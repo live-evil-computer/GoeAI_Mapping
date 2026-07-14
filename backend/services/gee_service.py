@@ -239,7 +239,8 @@ def fetch_embedding_rgb(
     }
 
 
-def fetch_embedding_imagery(geojson: Dict, year: int = 2024) -> Dict:
+def fetch_embedding_imagery(geojson: Dict, year: int = 2024,
+                            progress_callback=None) -> Dict:
     """
     获取指定ROI的Satellite Embedding影像 (带缓存, 完整64波段)
 
@@ -254,6 +255,7 @@ def fetch_embedding_imagery(geojson: Dict, year: int = 2024) -> Dict:
     Args:
         geojson: GeoJSON格式的ROI多边形
         year: 数据年份
+        progress_callback: 可选回调 fn(current, total, message)，用于报告下载进度
 
     Returns:
         dict: image_array(64,H,W), bounds, shape, scale
@@ -280,24 +282,28 @@ def fetch_embedding_imagery(geojson: Dict, year: int = 2024) -> Dict:
 
     # 下载缺失的patches
     if missing_patches:
-        logger.info(f"Downloading {len(missing_patches)} missing patches from GEE...")
-        for patch in missing_patches:
+        total_missing = len(missing_patches)
+        logger.info(f"Downloading {total_missing} missing patches from GEE...")
+        for i, patch in enumerate(missing_patches):
             try:
                 arr = download_patch(patch)
                 cache.save_patch(patch, arr)
-                patch.cached = True
-                cached_patches.append(patch)
             except Exception as e:
                 logger.error(f"Failed to download patch {patch.patch_id}: {e}")
-                # 用零填充失败的patch
                 arr = np.zeros((InferenceConfig.EMBEDDING_BANDS,
                                 InferenceConfig.PATCH_PIXELS,
                                 InferenceConfig.PATCH_PIXELS), dtype=np.float32)
                 cache.save_patch(patch, arr)
+            finally:
                 patch.cached = True
                 cached_patches.append(patch)
+                if progress_callback:
+                    progress_callback(i + 1, total_missing,
+                                      f"下载 patch {i+1}/{total_missing}")
     else:
         logger.info("All patches cached, using local data")
+        if progress_callback:
+            progress_callback(1, 1, "所有 patches 已缓存")
 
     # 拼接patches并裁剪到ROI (返回与像素精确对齐的实际地理边界，避免叠加位移)
     image_array, actual_bounds = cache.assemble_patches(cached_patches, (west, south, east, north))

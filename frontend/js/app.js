@@ -19,9 +19,12 @@ let baseLayers = {};
 let currentBaseLayer = null;
 let drawHandler = null;
 let searchMarker = null;
-let currentTaskId = null;  // fetch-imagery 返回的 task_id，用于 predict-from-task
-let hasPredicted = false;  // 是否已执行预测 (用于阈值调整)
-let currentViewMode = 'heatmap';  // 'heatmap' 或 'binary'
+let currentDownloadTaskId = null;   // 下载任务的 task_id
+let currentPredictTaskId = null;    // 预测任务的 task_id (用于阈值调整)
+let hasPredicted = false;           // 是否已执行预测
+let currentViewMode = 'heatmap';    // 'heatmap' 或 'binary'
+let pollingTimer = null;            // 轮询定时器
+let activeTasks = new Set();        // 活跃任务 ID 集合
 
 // ==================== 初始化地图 ====================
 function initMap() {
@@ -236,10 +239,12 @@ function initDrawTools() {
         currentROI = geojson;
         updateROIInfo(geojson);
 
+        document.getElementById('previewBtn').disabled = false;
         document.getElementById('fetchEmbBtn').disabled = false;
         document.getElementById('predictBtn').disabled = true;
-        currentTaskId = null;
-        document.getElementById('predictHint').textContent = 'ROI已选定，请先下载影像';
+        currentDownloadTaskId = null;
+        currentPredictTaskId = null;
+        document.getElementById('predictHint').textContent = 'ROI已选定，可预览或下载影像';
         document.getElementById('predictHint').style.color = '#aaa';
 
         // 展开"操作"分区
@@ -265,17 +270,20 @@ function clearDrawing() {
     if (predictionLayer) { map.removeLayer(predictionLayer); predictionLayer = null; }
     if (embeddingLayer) { map.removeLayer(embeddingLayer); embeddingLayer = null; }
     document.getElementById('roiSection').style.display = 'none';
+    document.getElementById('previewBtn').disabled = true;
     document.getElementById('fetchEmbBtn').disabled = true;
     document.getElementById('predictBtn').disabled = true;
-    currentTaskId = null;
+    currentDownloadTaskId = null;
+    currentPredictTaskId = null;
     hasPredicted = false;
     currentViewMode = 'heatmap';
     setViewMode('heatmap');
+    stopPolling();
     document.getElementById('predictHint').textContent = '请先绘制 ROI 区域';
     document.getElementById('predictHint').style.color = '#aaa';
-    // 隐藏结果分区和透明度分区
     document.getElementById('resultSection').classList.add('collapsible-hidden');
     document.getElementById('opacitySection').classList.add('collapsible-hidden');
+    document.getElementById('tasksSection').classList.add('collapsible-hidden');
     document.getElementById('overlayList').innerHTML = '<div class="layer-item-empty">暂无图层</div>';
     if (drawHandler) { drawHandler.disable(); drawHandler = null; }
 }
@@ -371,7 +379,7 @@ function initThresholdSlider() {
     });
     // 松开后触发阈值重新分类 (仅在已预测时)
     slider.addEventListener('change', function() {
-        if (hasPredicted && currentTaskId) {
+        if (hasPredicted && currentPredictTaskId) {
             // 阈值改变后自动切换到二元分类视图
             setViewMode('binary');
             applyThreshold('binary');
@@ -401,7 +409,7 @@ function setViewMode(mode) {
 
 // ==================== 应用阈值 (无需重新推理) ====================
 async function applyThreshold(mode) {
-    if (!currentTaskId) return;
+    if (!currentPredictTaskId) return;
     const threshold = parseFloat(document.getElementById('thresholdSlider').value);
 
     showLoading(mode === 'heatmap' ? '生成热力图...' : '应用阈值分类...', `阈值: ${threshold.toFixed(2)}`);
@@ -412,7 +420,7 @@ async function applyThreshold(mode) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                task_id: currentTaskId,
+                task_id: currentPredictTaskId,
                 threshold: threshold,
                 mode: mode
             })
@@ -454,33 +462,72 @@ async function applyThreshold(mode) {
     }
 }
 
-// ==================== 下载64波段影像 ====================
-async function fetchEmbedding() {
+// ==================== 预览影像 (3波段, 异步任务) ====================
+async function previewImagery() {
     if (!currentROI) return;
-
     const year = parseInt(document.getElementById('yearSelect').value);
 
-    const requestBody = {
-        geojson: { type: currentROI.type, coordinates: currentROI.coordinates },
-        year: year
-    };
+    document.getElementById('tasksSection').classList.remove('collapsible-hidden');
+    expandSection('tasks');
+    setStatus('working', '提交预览任务...');
 
-    showLoading('正在下载 64 波段影像...', '从 GEE 获取完整 Satellite Embedding (较慢，请耐心等待)');
-    setStatus('working', '下载影像中...');
+    try {
+        const response = await fetch(`${API_BASE}/api/tasks/preview`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                geojson: { type: currentROI.type, coordinates: currentROI.coordinates },
+                year: year
+            })
+        });
+
+        if (!response.ok) {
+            const err = await response.json().catch(() => ({}));
+            throw new Error(err.detail || `HTTP ${response.status}`);
+        }
+
+        const result = await response.json();
+        activeTasks.add(result.task_id);
+        startPolling();
+        setStatus('working', '预览中...');
+
+        document.getElementById('predictHint').textContent = 'RGB 预览获取中...';
+        document.getElementById('predictHint').style.color = '#ff9800';
+    } catch (error) {
+        console.error('Submit preview error:', error);
+        setStatus('error', '提交失败');
+        alert(`提交预览任务失败: ${error.message}`);
+    }
+}
+
+// ==================== 下载64波段影像 (异步任务) ====================
+async function fetchEmbedding() {
+    if (!currentROI) return;
+    const year = parseInt(document.getElementById('yearSelect').value);
 
     // 重置预测状态
-    currentTaskId = null;
+    currentDownloadTaskId = null;
+    currentPredictTaskId = null;
     hasPredicted = false;
     currentViewMode = 'heatmap';
     setViewMode('heatmap');
     document.getElementById('predictBtn').disabled = true;
+    document.getElementById('saveResultBtn').disabled = true;
     if (predictionLayer) { map.removeLayer(predictionLayer); predictionLayer = null; }
 
+    // 显示任务面板
+    document.getElementById('tasksSection').classList.remove('collapsible-hidden');
+    expandSection('tasks');
+    setStatus('working', '提交下载任务...');
+
     try {
-        const response = await fetch(`${API_BASE}/api/fetch-imagery`, {
+        const response = await fetch(`${API_BASE}/api/tasks/download`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestBody)
+            body: JSON.stringify({
+                geojson: { type: currentROI.type, coordinates: currentROI.coordinates },
+                year: year
+            })
         });
 
         if (!response.ok) {
@@ -488,51 +535,37 @@ async function fetchEmbedding() {
             throw new Error(err.detail || `HTTP ${response.status}`);
         }
 
-        updateLoading('正在生成 RGB 可视化...', '波段: A01(R), A16(G), A09(B)');
-
         const result = await response.json();
+        currentDownloadTaskId = result.task_id;
+        activeTasks.add(result.task_id);
+        startPolling();
+        setStatus('working', '下载中...');
 
-        if (result.status === 'success' && result.task_id) {
-            currentTaskId = result.task_id;
-            displayEmbeddingResult(result);
-            document.getElementById('predictBtn').disabled = false;
-            document.getElementById('predictHint').textContent = '影像已下载，可开始预测';
-            document.getElementById('predictHint').style.color = '#2e7d32';
-            setStatus('success', '影像下载完成');
-        } else {
-            throw new Error(result.message || '下载失败');
-        }
+        document.getElementById('predictHint').textContent = '影像下载中，请等待...';
+        document.getElementById('predictHint').style.color = '#ff9800';
     } catch (error) {
-        console.error('Fetch imagery error:', error);
-        setStatus('error', '下载失败');
-        alert(`下载影像失败: ${error.message}`);
-    } finally {
-        hideLoading();
+        console.error('Submit download error:', error);
+        setStatus('error', '提交失败');
+        alert(`提交下载任务失败: ${error.message}`);
     }
 }
 
-// ==================== 预测 ====================
+// ==================== 预测 (异步任务) ====================
 async function runPrediction() {
-    if (!currentROI || !currentTaskId) {
+    if (!currentDownloadTaskId) {
         alert('请先下载影像');
         return;
     }
 
-    const threshold = parseFloat(document.getElementById('thresholdSlider').value);
-
-    const requestBody = {
-        task_id: currentTaskId,
-        threshold: threshold
-    };
-
-    showLoading('正在进行模型推理...', 'UNet 水稻分类预测中');
-    setStatus('working', '预测中...');
+    setStatus('working', '提交预测任务...');
 
     try {
-        const response = await fetch(`${API_BASE}/api/predict-from-task`, {
+        const response = await fetch(`${API_BASE}/api/tasks/predict`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestBody)
+            body: JSON.stringify({
+                download_task_id: currentDownloadTaskId
+            })
         });
 
         if (!response.ok) {
@@ -541,23 +574,152 @@ async function runPrediction() {
         }
 
         const result = await response.json();
+        currentPredictTaskId = result.task_id;
+        activeTasks.add(result.task_id);
+        startPolling();
+        setStatus('working', '预测中...');
+    } catch (error) {
+        console.error('Submit predict error:', error);
+        setStatus('error', '提交失败');
+        alert(`提交预测任务失败: ${error.message}`);
+    }
+}
 
-        if (result.status === 'success') {
+// ==================== 任务轮询 ====================
+function startPolling() {
+    if (pollingTimer) return;
+    pollingTimer = setInterval(pollTasks, 2000);
+    pollTasks();
+}
+
+function stopPolling() {
+    if (pollingTimer) {
+        clearInterval(pollingTimer);
+        pollingTimer = null;
+    }
+}
+
+async function pollTasks() {
+    try {
+        const response = await fetch(`${API_BASE}/api/tasks`);
+        if (!response.ok) return;
+        const data = await response.json();
+
+        renderTaskList(data.tasks);
+
+        let stillActive = false;
+        for (const task of data.tasks) {
+            if (activeTasks.has(task.task_id)) {
+                if (task.status === 'completed') {
+                    activeTasks.delete(task.task_id);
+                    onTaskCompleted(task);
+                } else if (task.status === 'failed' || task.status === 'timeout') {
+                    activeTasks.delete(task.task_id);
+                    onTaskFailed(task);
+                } else {
+                    stillActive = true;
+                }
+            }
+        }
+
+        if (activeTasks.size === 0 && !stillActive) {
+            stopPolling();
+        }
+    } catch (e) {
+        console.warn('Poll error:', e);
+    }
+}
+
+function onTaskCompleted(task) {
+    if (task.task_type === 'preview') {
+        if (task.result && task.result.embedding_image) {
+            displayEmbeddingResult(task.result);
+        }
+        document.getElementById('predictHint').textContent = '预览已显示，请下载64波段影像以进行预测';
+        document.getElementById('predictHint').style.color = '#1565c0';
+        setStatus('success', '预览完成');
+    } else if (task.task_type === 'download') {
+        if (task.result && task.result.embedding_image) {
+            displayEmbeddingResult(task.result);
+        }
+        document.getElementById('predictBtn').disabled = false;
+        document.getElementById('predictHint').textContent = '影像已下载，可开始预测';
+        document.getElementById('predictHint').style.color = '#2e7d32';
+        setStatus('success', '下载完成');
+    } else if (task.task_type === 'predict') {
+        if (task.result) {
             hasPredicted = true;
+            currentPredictTaskId = task.task_id;
             currentViewMode = 'heatmap';
             setViewMode('heatmap');
-            displayPredictionResult(result);
+            displayPredictionResult(task.result);
+            document.getElementById('saveResultBtn').disabled = false;
             setStatus('success', '预测完成');
-        } else {
-            throw new Error(result.message || '预测失败');
         }
-    } catch (error) {
-        console.error('Prediction error:', error);
-        setStatus('error', '预测失败');
-        alert(`预测失败: ${error.message}`);
-    } finally {
-        hideLoading();
     }
+}
+
+function onTaskFailed(task) {
+    setStatus('error', task.error || '任务失败');
+    if (task.task_type === 'preview') {
+        document.getElementById('predictHint').textContent = `预览失败: ${task.error || ''}`;
+        document.getElementById('predictHint').style.color = '#c62828';
+        alert(`预览失败: ${task.error || '未知错误'}`);
+    } else if (task.task_type === 'download') {
+        document.getElementById('predictHint').textContent = `下载失败: ${task.error || ''}`;
+        document.getElementById('predictHint').style.color = '#c62828';
+        alert(`下载失败: ${task.error || '未知错误'}`);
+    } else {
+        alert(`预测失败: ${task.error || '未知错误'}`);
+    }
+}
+
+// ==================== 任务列表渲染 ====================
+function renderTaskList(tasks) {
+    const container = document.getElementById('taskList');
+    if (!tasks || tasks.length === 0) {
+        container.innerHTML = '<div class="task-empty">暂无任务</div>';
+        return;
+    }
+
+    const statusIcons = {
+        pending: '⏳', running: '🔄', completed: '✅',
+        failed: '❌', timeout: '⏱️'
+    };
+    const typeIcons = { preview: '👁️', download: '📥', predict: '🔬' };
+
+    container.innerHTML = tasks.map(task => {
+        const statusClass = `task-status-${task.status}`;
+        const statusIcon = statusIcons[task.status] || '❓';
+        const typeIcon = typeIcons[task.task_type] || '📋';
+        const progressPct = Math.round((task.progress || 0) * 100);
+
+        let progressHtml = '';
+        if (task.status === 'running' || task.status === 'pending') {
+            progressHtml = `
+                <div class="task-progress-bar">
+                    <div class="task-progress-fill" style="width:${progressPct}%"></div>
+                </div>
+                <div class="task-progress-text">${task.progress_message || ''}</div>
+            `;
+        } else if (task.status === 'failed' || task.status === 'timeout') {
+            progressHtml = `<div class="task-error-text">${task.error || '未知错误'}</div>`;
+        } else if (task.status === 'completed') {
+            const msg = task.result?.message || '完成';
+            progressHtml = `<div class="task-success-text">${msg}</div>`;
+        }
+
+        return `
+            <div class="task-item ${statusClass}" data-task-id="${task.task_id}">
+                <div class="task-item-header">
+                    <span class="task-type-icon">${typeIcon}</span>
+                    <span class="task-desc">${task.description}</span>
+                    <span class="task-status-icon">${statusIcon}</span>
+                </div>
+                ${progressHtml}
+            </div>
+        `;
+    }).join('');
 }
 
 // ==================== 显示Embedding结果 ====================
@@ -766,6 +928,183 @@ async function checkBackendHealth() {
     }
 }
 
+// ==================== 预测结果存储 ====================
+let storedLayer = null;       // 已存储结果叠加图层
+let activeStoredId = null;   // 当前显示的已存储结果 ID
+
+async function savePrediction() {
+    if (!currentPredictTaskId) {
+        alert('请先执行预测');
+        return;
+    }
+    const year = parseInt(document.getElementById('yearSelect').value);
+    const threshold = parseFloat(document.getElementById('thresholdSlider').value);
+
+    setStatus('working', '存储中...');
+
+    try {
+        const response = await fetch(`${API_BASE}/api/storage/save`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                predict_task_id: currentPredictTaskId,
+                year: year,
+                threshold: threshold
+            })
+        });
+
+        if (!response.ok) {
+            const err = await response.json().catch(() => ({}));
+            throw new Error(err.detail || `HTTP ${response.status}`);
+        }
+
+        const result = await response.json();
+        if (result.status === 'success') {
+            const p = result.prediction;
+            setStatus('success', `已存储 ${p.name}`);
+            alert(`存储成功!\n名称: ${p.name}\n阈值: ${p.threshold}\n水稻: ${p.rice_pixels}/${p.total_pixels} (${(p.rice_ratio * 100).toFixed(1)}%)\n面积: ${p.rice_area_km2} km²`);
+            loadStoredList();
+            document.getElementById('storedSection').classList.remove('collapsible-hidden');
+            expandSection('stored');
+        } else {
+            throw new Error(result.detail || '存储失败');
+        }
+    } catch (error) {
+        console.error('Save error:', error);
+        setStatus('error', '存储失败');
+        alert(`存储失败: ${error.message}`);
+    }
+}
+
+async function loadStoredList() {
+    try {
+        const response = await fetch(`${API_BASE}/api/storage`);
+        if (!response.ok) return;
+        const data = await response.json();
+
+        const container = document.getElementById('storedList');
+        if (!data.predictions || data.predictions.length === 0) {
+            container.innerHTML = '<div class="task-empty">暂无存储</div>';
+            return;
+        }
+
+        // 按年份分组
+        const groups = {};
+        for (const p of data.predictions) {
+            if (!groups[p.year]) groups[p.year] = [];
+            groups[p.year].push(p);
+        }
+
+        const sortedYears = Object.keys(groups).sort((a, b) => b - a);
+
+        container.innerHTML = sortedYears.map(year => {
+            const preds = groups[year];
+
+            const itemsHtml = preds.map(p => `
+                <div class="stored-item ${activeStoredId === p.id ? 'active' : ''}" data-stored-id="${p.id}">
+                    <div class="stored-item-info" onclick="loadStoredPrediction('${p.id}')">
+                        <span class="stored-item-year">${p.name}</span>
+                        <span class="stored-item-stats">水稻 ${(p.rice_ratio * 100).toFixed(1)}% · ${p.rice_area_km2} km² · 阈值 ${p.threshold}</span>
+                    </div>
+                    <div class="stored-item-actions">
+                        <button class="stored-item-btn" title="显示" onclick="loadStoredPrediction('${p.id}')">👁️</button>
+                        <button class="stored-item-btn" title="下载 GeoTIFF" onclick="downloadPrediction('${p.id}')">⬇️</button>
+                        <button class="stored-item-btn delete" title="删除" onclick="deleteStoredPrediction('${p.id}')">🗑️</button>
+                    </div>
+                </div>
+            `).join('');
+
+            return `
+                <div class="stored-year-group">
+                    <div class="stored-year-header">
+                        <span class="stored-year-label">${year} 年 (${preds.length})</span>
+                    </div>
+                    ${itemsHtml}
+                </div>
+            `;
+        }).join('');
+    } catch (e) {
+        console.warn('Load stored list error:', e);
+    }
+}
+
+function downloadPrediction(predId) {
+    window.open(`${API_BASE}/api/storage/${predId}/download`, '_blank');
+}
+
+async function loadStoredPrediction(predId) {
+    try {
+        const response = await fetch(`${API_BASE}/api/storage/${predId}`);
+        if (!response.ok) {
+            const err = await response.json().catch(() => ({}));
+            throw new Error(err.detail || `HTTP ${response.status}`);
+        }
+
+        const result = await response.json();
+        if (result.status !== 'success') {
+            throw new Error('加载失败');
+        }
+
+        // 移除旧的存储图层
+        if (storedLayer) {
+            map.removeLayer(storedLayer);
+            storedLayer = null;
+        }
+
+        // 显示已存储的分类图
+        const imageUrl = `data:image/png;base64,${result.image}`;
+        const bounds = [
+            [result.bounds.south, result.bounds.west],
+            [result.bounds.north, result.bounds.east]
+        ];
+        const opacityVal = parseInt(document.getElementById('opacitySlider').value) / 100;
+        storedLayer = L.imageOverlay(imageUrl, bounds, {
+            opacity: opacityVal,
+            interactive: false
+        }).addTo(map);
+        storedLayer.bringToFront();
+
+        activeStoredId = predId;
+        map.fitBounds(bounds, { padding: [50, 50] });
+
+        // 更新列表高亮
+        loadStoredList();
+        setStatus('success', `已加载 ${result.year} 年存储结果`);
+    } catch (error) {
+        console.error('Load stored error:', error);
+        alert(`加载失败: ${error.message}`);
+    }
+}
+
+async function deleteStoredPrediction(predId) {
+    if (!confirm('确认删除此存储结果？')) return;
+
+    try {
+        const response = await fetch(`${API_BASE}/api/storage/${predId}`, {
+            method: 'DELETE'
+        });
+
+        if (!response.ok) {
+            const err = await response.json().catch(() => ({}));
+            throw new Error(err.detail || `HTTP ${response.status}`);
+        }
+
+        if (activeStoredId === predId) {
+            if (storedLayer) {
+                map.removeLayer(storedLayer);
+                storedLayer = null;
+            }
+            activeStoredId = null;
+        }
+
+        setStatus('success', '已删除');
+        loadStoredList();
+    } catch (error) {
+        console.error('Delete stored error:', error);
+        alert(`删除失败: ${error.message}`);
+    }
+}
+
 // ==================== 启动 ====================
 document.addEventListener('DOMContentLoaded', function() {
     initMap();
@@ -778,9 +1117,12 @@ document.addEventListener('DOMContentLoaded', function() {
     initThresholdSlider();
     initViewModeToggle();
 
+    document.getElementById('previewBtn').addEventListener('click', previewImagery);
     document.getElementById('fetchEmbBtn').addEventListener('click', fetchEmbedding);
     document.getElementById('predictBtn').addEventListener('click', runPrediction);
+    document.getElementById('saveResultBtn').addEventListener('click', savePrediction);
 
     checkBackendHealth();
+    loadStoredList();
     console.log('GeoAI Rice Mapping initialized (GEE layout), API:', API_BASE);
 });

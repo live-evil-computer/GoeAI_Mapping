@@ -146,16 +146,22 @@ def fetch_embedding_preview(geojson: Dict, year: int = 2024) -> Dict:
         }
 
 
-def download_imagery(geojson: Dict, year: int = 2024) -> Dict:
+def download_imagery(geojson: Dict, year: int = 2024,
+                     progress_callback=None) -> Dict:
     """
     下载64波段影像 + 生成RGB预览 (不执行推理)
+
+    Args:
+        geojson: ROI GeoJSON
+        year: 数据年份
+        progress_callback: 可选回调 fn(current, total, message)
 
     Returns:
         dict: image_array, bounds, shape, scale, embedding_image (base64)
     """
     try:
         logger.info("Downloading 64-band embedding imagery from GEE...")
-        gee_result = fetch_embedding_imagery(geojson, year)
+        gee_result = fetch_embedding_imagery(geojson, year, progress_callback)
         image_array = gee_result['image_array']
         bounds = gee_result['bounds']
         shape = gee_result['shape']

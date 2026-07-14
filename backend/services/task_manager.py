@@ -1,0 +1,324 @@
+"""
+任务队列管理模块
+GEE 风格的后台任务执行：非阻塞下载/预测 + 进度反馈 + 超时/失败处理
+
+核心组件:
+- TaskInfo: 单个任务的状态数据
+- TaskManager: 管理任务生命周期 (创建/提交/查询/删除)，使用 ThreadPoolExecutor 后台执行
+"""
+import time
+import uuid
+import logging
+import threading
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Any
+from concurrent.futures import ThreadPoolExecutor, Future
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class TaskInfo:
+    """单个任务的状态信息"""
+    task_id: str
+    task_type: str                        # 'download' | 'predict'
+    description: str
+    status: str = 'pending'               # 'pending' | 'running' | 'completed' | 'failed' | 'timeout'
+    progress: float = 0.0                 # 0.0 - 1.0
+    progress_message: str = ''
+    result: Optional[Dict[str, Any]] = None  # 完成时的返回数据
+    error: Optional[str] = None
+    created_at: float = field(default_factory=time.time)
+    started_at: Optional[float] = None
+    completed_at: Optional[float] = None
+    roi_geojson: Optional[Dict] = None
+    year: Optional[int] = None
+
+    # 数据缓存字段 (替代旧的 _temp_storage)
+    image_array: Optional[np.ndarray] = None  # download 完成时存储
+    bounds: Optional[Dict] = None
+    shape: Optional[List[int]] = None
+    scale: Optional[float] = None
+    prob_map: Optional[np.ndarray] = None     # predict 完成时存储
+    valid_mask: Optional[np.ndarray] = None   # predict 完成时存储 (有效像素掩膜)
+
+
+class TaskManager:
+    """
+    任务队列管理器 (单例)
+    使用 ThreadPoolExecutor 后台执行阻塞任务 (GEE下载/模型推理)
+    """
+
+    def __init__(self, max_workers: int = 2, timeout_seconds: int = 300):
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='task')
+        self._tasks: Dict[str, TaskInfo] = {}
+        self._futures: Dict[str, Future] = {}
+        self._lock = threading.Lock()
+        self._timeout_seconds = timeout_seconds
+        self._max_completed = 10  # 最多保留10个已完成任务
+
+        logger.info(f"TaskManager initialized (max_workers={max_workers}, timeout={timeout_seconds}s)")
+
+    def create_task(self, task_type: str, description: str,
+                    roi_geojson: Optional[Dict] = None,
+                    year: Optional[int] = None) -> str:
+        """创建新任务，返回 task_id"""
+        task_id = uuid.uuid4().hex[:12]
+        task = TaskInfo(
+            task_id=task_id,
+            task_type=task_type,
+            description=description,
+            roi_geojson=roi_geojson,
+            year=year,
+        )
+        with self._lock:
+            self._tasks[task_id] = task
+        logger.info(f"Task created: {task_id} ({task_type}, {description})")
+        return task_id
+
+    def submit_download(self, task_id: str, geojson: Dict, year: int):
+        """提交下载任务到线程池"""
+        task = self._tasks.get(task_id)
+        if not task:
+            logger.error(f"submit_download: task {task_id} not found")
+            return
+
+        def _do_download():
+            try:
+                from services.gee_service import initialize_gee
+                from services.prediction_service import download_imagery
+
+                # 确保GEE已初始化 (幂等)
+                initialize_gee()
+
+                with self._lock:
+                    task.status = 'running'
+                    task.started_at = time.time()
+
+                def progress_cb(current, total, message=''):
+                    self.update_progress(task_id, current, total, message)
+
+                result = download_imagery(geojson, year, progress_callback=progress_cb)
+
+                if result.get('status') == 'success':
+                    with self._lock:
+                        task.image_array = result['image_array']
+                        task.bounds = result['bounds']
+                        task.shape = result['shape']
+                        task.scale = result['scale']
+                        task.result = {
+                            'embedding_image': result.get('embedding_image'),
+                            'bounds': result['bounds'],
+                            'shape': list(result['shape']),
+                            'message': result.get('message', '下载完成'),
+                        }
+                        task.status = 'completed'
+                        task.progress = 1.0
+                        task.progress_message = '完成'
+                        task.completed_at = time.time()
+                    logger.info(f"Download task {task_id} completed: {task.shape}")
+                else:
+                    raise RuntimeError(result.get('message', '下载失败'))
+
+            except Exception as e:
+                logger.error(f"Download task {task_id} failed: {e}", exc_info=True)
+                with self._lock:
+                    task.status = 'failed'
+                    task.error = str(e)
+                    task.completed_at = time.time()
+
+        future = self._executor.submit(_do_download)
+        with self._lock:
+            self._futures[task_id] = future
+            self._cleanup_completed()
+
+    def submit_preview(self, task_id: str, geojson: Dict, year: int):
+        """提交预览任务到线程池 (3波段 RGB, 快速)"""
+        task = self._tasks.get(task_id)
+        if not task:
+            logger.error(f"submit_preview: task {task_id} not found")
+            return
+
+        def _do_preview():
+            try:
+                from services.gee_service import initialize_gee
+                from services.prediction_service import fetch_embedding_preview
+
+                initialize_gee()
+
+                with self._lock:
+                    task.status = 'running'
+                    task.started_at = time.time()
+                    task.progress_message = '获取 RGB 预览...'
+
+                result = fetch_embedding_preview(geojson, year)
+
+                if result.get('status') == 'success':
+                    with self._lock:
+                        task.bounds = result.get('bounds')
+                        task.result = {
+                            'embedding_image': result.get('embedding_image'),
+                            'bounds': result.get('bounds'),
+                            'shape': result.get('shape'),
+                            'message': result.get('message', '预览完成'),
+                        }
+                        task.status = 'completed'
+                        task.progress = 1.0
+                        task.progress_message = '完成'
+                        task.completed_at = time.time()
+                    logger.info(f"Preview task {task_id} completed")
+                else:
+                    raise RuntimeError(result.get('message', '预览失败'))
+
+            except Exception as e:
+                logger.error(f"Preview task {task_id} failed: {e}", exc_info=True)
+                with self._lock:
+                    task.status = 'failed'
+                    task.error = str(e)
+                    task.completed_at = time.time()
+
+        future = self._executor.submit(_do_preview)
+        with self._lock:
+            self._futures[task_id] = future
+            self._cleanup_completed()
+
+    def submit_predict(self, task_id: str, download_task_id: str,
+                       threshold: Optional[float] = None):
+        """提交预测任务到线程池"""
+        task = self._tasks.get(task_id)
+        if not task:
+            logger.error(f"submit_predict: task {task_id} not found")
+            return
+
+        download_task = self._tasks.get(download_task_id)
+        if not download_task or download_task.status != 'completed':
+            with self._lock:
+                task.status = 'failed'
+                task.error = f"下载任务 {download_task_id} 不存在或未完成"
+                task.completed_at = time.time()
+            return
+
+        if download_task.image_array is None:
+            with self._lock:
+                task.status = 'failed'
+                task.error = "下载任务的影像数据为空"
+                task.completed_at = time.time()
+            return
+
+        image_array = download_task.image_array
+        bounds = download_task.bounds
+        scale = download_task.scale
+
+        def _do_predict():
+            try:
+                from services.prediction_service import predict_from_array
+
+                with self._lock:
+                    task.status = 'running'
+                    task.started_at = time.time()
+                    task.progress_message = '推理中...'
+
+                result = predict_from_array(image_array, bounds, scale, threshold)
+
+                # 计算有效像素掩膜 (embedding 非全零的区域)
+                valid_mask = np.any(image_array != 0, axis=0)
+
+                with self._lock:
+                    task.prob_map = result.get('prob_map')
+                    task.valid_mask = valid_mask
+                    task.bounds = bounds
+                    task.scale = scale
+                    task.result = {
+                        'prediction_image': result.get('prediction_image'),
+                        'bounds': bounds,
+                        'stats': result.get('stats'),
+                        'message': result.get('message', '预测完成'),
+                    }
+                    task.status = 'completed'
+                    task.progress = 1.0
+                    task.progress_message = '完成'
+                    task.completed_at = time.time()
+                logger.info(f"Predict task {task_id} completed")
+
+            except Exception as e:
+                logger.error(f"Predict task {task_id} failed: {e}", exc_info=True)
+                with self._lock:
+                    task.status = 'failed'
+                    task.error = str(e)
+                    task.completed_at = time.time()
+
+        future = self._executor.submit(_do_predict)
+        with self._lock:
+            self._futures[task_id] = future
+            self._cleanup_completed()
+
+    def update_progress(self, task_id: str, current: int, total: int, message: str = ''):
+        """更新任务进度 (线程安全)"""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                return
+            task.progress = current / total if total > 0 else 1.0
+            task.progress_message = message
+
+    def get_task(self, task_id: str) -> Optional[TaskInfo]:
+        """获取单个任务 (含超时检测)"""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                return None
+            self._check_timeout(task)
+            return task
+
+    def get_all_tasks(self) -> List[TaskInfo]:
+        """获取所有任务 (按创建时间降序)"""
+        with self._lock:
+            for t in self._tasks.values():
+                self._check_timeout(t)
+            return sorted(self._tasks.values(), key=lambda t: t.created_at, reverse=True)
+
+    def delete_task(self, task_id: str) -> bool:
+        """删除任务 (仅允许删除已完成/失败/超时的任务)"""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                return False
+            if task.status in ('pending', 'running'):
+                return False
+            self._tasks.pop(task_id, None)
+            self._futures.pop(task_id, None)
+            logger.info(f"Task {task_id} deleted")
+            return True
+
+    def _check_timeout(self, task: TaskInfo):
+        """检测任务是否超时 (调用方需持有锁)"""
+        if task.status == 'running' and task.started_at:
+            elapsed = time.time() - task.started_at
+            if elapsed > self._timeout_seconds:
+                task.status = 'timeout'
+                task.error = f'任务超时 ({elapsed:.0f}s > {self._timeout_seconds}s)'
+                task.completed_at = time.time()
+                logger.warning(f"Task {task.task_id} timed out ({elapsed:.0f}s)")
+                # 尝试取消 future (可能无效如果已在运行)
+                future = self._futures.get(task.task_id)
+                if future:
+                    future.cancel()
+
+    def _cleanup_completed(self):
+        """清理过多的已完成任务 (调用方需持有锁)"""
+        completed = [t for t in self._tasks.values()
+                     if t.status in ('completed', 'failed', 'timeout')]
+        if len(completed) > self._max_completed:
+            # 按完成时间排序，删除最旧的
+            completed.sort(key=lambda t: t.completed_at or 0)
+            for t in completed[:len(completed) - self._max_completed]:
+                self._tasks.pop(t.task_id, None)
+                self._futures.pop(t.task_id, None)
+                logger.info(f"Auto-cleaned old task: {t.task_id}")
+
+    def shutdown(self):
+        """关闭线程池"""
+        self._executor.shutdown(wait=False)
+        logger.info("TaskManager shutdown")

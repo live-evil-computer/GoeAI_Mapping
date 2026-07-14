@@ -17,6 +17,9 @@ cache/
 *.npy
 *.tif
 
+# 存储数据 (预测结果)
+backend/storage/
+
 # IDE
 .vscode/
 .idea/

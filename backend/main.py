@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 
 # 将backend目录添加到path，确保模块导入
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -31,6 +31,8 @@ from services.prediction_service import (
     download_imagery, predict_from_array, threshold_from_prob_map
 )
 from services.cache_service import PatchCache
+from services.task_manager import TaskManager
+from services.storage_service import StorageService
 
 # ==================== 日志配置 ====================
 logging.basicConfig(
@@ -108,13 +110,27 @@ class PredictFromTaskRequest(BaseModel):
 
 
 class ThresholdFromTaskRequest(BaseModel):
-    task_id: str = Field(..., description="predict-from-task 返回的 task_id (需已预测)")
+    task_id: str = Field(..., description="predict 任务返回的 task_id (需已预测)")
     threshold: float = Field(..., description="新的概率阈值", ge=0.05, le=0.95)
     mode: Optional[str] = Field('binary', description="'binary' 二元分类图 / 'heatmap' 热力图")
 
 
-# ==================== 临时存储 (生产环境应使用GCS) ====================
+class DownloadTaskRequest(BaseModel):
+    geojson: GeoJSONGeometry = Field(..., description="ROI的GeoJSON几何对象")
+    year: int = Field(2024, description="数据年份", ge=2018, le=2025)
+
+
+class PredictTaskRequest(BaseModel):
+    download_task_id: str = Field(..., description="下载任务的 task_id")
+    threshold: Optional[float] = Field(None, description="概率阈值", ge=0.1, le=0.9)
+
+
+# ==================== 临时存储 (旧端点兼容) ====================
 _temp_storage: Dict[str, Dict] = {}
+
+# ==================== 任务队列管理器 ====================
+task_manager = TaskManager(max_workers=2, timeout_seconds=300)
+storage_service = StorageService()
 
 
 # ==================== API 端点 ====================
@@ -285,34 +301,166 @@ async def api_predict_from_task(request: PredictFromTaskRequest):
 async def api_threshold_from_task(request: ThresholdFromTaskRequest):
     """
     API端点: 基于已缓存的 prob_map + 新阈值，重新生成可视化 + 统计 (无需重新推理)
-    需先调用 /api/predict-from-task 执行预测 (prob_map 被缓存)
+    优先从 TaskManager 获取 prob_map (predict task_id)，兼容旧 _temp_storage
     """
-    if request.task_id not in _temp_storage:
-        raise HTTPException(status_code=404, detail=f"task_id {request.task_id} 不存在或已过期")
+    # 优先从 TaskManager 获取
+    task = task_manager.get_task(request.task_id)
+    if task and task.status == 'completed' and task.prob_map is not None:
+        try:
+            result = threshold_from_prob_map(
+                task.prob_map, task.bounds, task.scale,
+                threshold=request.threshold, mode=request.mode
+            )
+            return PredictResponse(
+                status="success",
+                prediction_image=result['prediction_image'],
+                embedding_image=None,
+                bounds=result['bounds'],
+                shape=list(task.prob_map.shape),
+                stats=result['stats'],
+                message=result['message']
+            )
+        except Exception as e:
+            logger.error(f"Threshold from task failed: {e}", exc_info=True)
+            raise HTTPException(status_code=500, detail=str(e))
 
-    stored = _temp_storage[request.task_id]
-    if 'prob_map' not in stored:
-        raise HTTPException(status_code=400, detail=f"task_id {request.task_id} 尚未执行预测，请先调用 /api/predict-from-task")
+    # 兼容旧 _temp_storage
+    if request.task_id in _temp_storage:
+        stored = _temp_storage[request.task_id]
+        if 'prob_map' not in stored:
+            raise HTTPException(status_code=400, detail=f"task_id {request.task_id} 尚未执行预测")
+        try:
+            result = threshold_from_prob_map(
+                stored['prob_map'], stored['bounds'], stored['scale'],
+                threshold=request.threshold, mode=request.mode
+            )
+            return PredictResponse(
+                status="success",
+                prediction_image=result['prediction_image'],
+                embedding_image=None,
+                bounds=result['bounds'],
+                shape=list(stored['prob_map'].shape),
+                stats=result['stats'],
+                message=result['message']
+            )
+        except Exception as e:
+            logger.error(f"Threshold from task failed: {e}", exc_info=True)
+            raise HTTPException(status_code=500, detail=str(e))
 
-    try:
-        result = threshold_from_prob_map(
-            stored['prob_map'], stored['bounds'], stored['scale'],
-            threshold=request.threshold, mode=request.mode
+    raise HTTPException(status_code=404, detail=f"task_id {request.task_id} 不存在或未完成预测")
+
+
+# ==================== 任务队列 API (GEE 风格) ====================
+
+@app.post("/api/tasks/download")
+async def api_create_download_task(request: DownloadTaskRequest):
+    """创建异步下载任务，立即返回 task_id，后台执行 64 波段下载"""
+    geojson_dict = {
+        "type": request.geojson.type,
+        "coordinates": request.geojson.coordinates
+    }
+    task_id = task_manager.create_task(
+        task_type='download',
+        description=f'下载影像 {request.year}',
+        roi_geojson=geojson_dict,
+        year=request.year
+    )
+    task_manager.submit_download(task_id, geojson_dict, request.year)
+    return {"task_id": task_id, "status": "pending"}
+
+
+@app.post("/api/tasks/preview")
+async def api_create_preview_task(request: DownloadTaskRequest):
+    """创建异步预览任务，3 波段 RGB 快速预览"""
+    geojson_dict = {
+        "type": request.geojson.type,
+        "coordinates": request.geojson.coordinates
+    }
+    task_id = task_manager.create_task(
+        task_type='preview',
+        description=f'预览影像 {request.year}',
+        roi_geojson=geojson_dict,
+        year=request.year
+    )
+    task_manager.submit_preview(task_id, geojson_dict, request.year)
+    return {"task_id": task_id, "status": "pending"}
+
+
+@app.post("/api/tasks/predict")
+async def api_create_predict_task(request: PredictTaskRequest):
+    """创建异步预测任务，基于已完成的下载任务执行推理"""
+    download_task = task_manager.get_task(request.download_task_id)
+    if not download_task:
+        raise HTTPException(status_code=404, detail=f"下载任务 {request.download_task_id} 不存在")
+    if download_task.status != 'completed':
+        raise HTTPException(
+            status_code=400,
+            detail=f"下载任务未完成 (当前状态: {download_task.status})"
         )
 
-        return PredictResponse(
-            status="success",
-            prediction_image=result['prediction_image'],
-            embedding_image=None,
-            bounds=result['bounds'],
-            shape=list(stored['prob_map'].shape),
-            stats=result['stats'],
-            message=result['message']
-        )
+    task_id = task_manager.create_task(
+        task_type='predict',
+        description='水稻预测'
+    )
+    task_manager.submit_predict(task_id, request.download_task_id, request.threshold)
+    return {"task_id": task_id, "status": "pending"}
 
-    except Exception as e:
-        logger.error(f"Threshold from task failed: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/tasks")
+async def api_list_tasks():
+    """列出所有任务及其状态"""
+    tasks = task_manager.get_all_tasks()
+    return {
+        "tasks": [
+            {
+                "task_id": t.task_id,
+                "task_type": t.task_type,
+                "description": t.description,
+                "status": t.status,
+                "progress": round(t.progress, 3),
+                "progress_message": t.progress_message,
+                "error": t.error,
+                "created_at": t.created_at,
+                "completed_at": t.completed_at,
+                "year": t.year,
+                "result": t.result if t.status == 'completed' else None,
+            }
+            for t in tasks
+        ]
+    }
+
+
+@app.get("/api/tasks/{task_id}")
+async def api_get_task(task_id: str):
+    """查询单个任务状态"""
+    task = task_manager.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {
+        "task_id": task.task_id,
+        "task_type": task.task_type,
+        "description": task.description,
+        "status": task.status,
+        "progress": round(task.progress, 3),
+        "progress_message": task.progress_message,
+        "error": task.error,
+        "created_at": task.created_at,
+        "started_at": task.started_at,
+        "completed_at": task.completed_at,
+        "result": task.result if task.status == 'completed' else None,
+    }
+
+
+@app.delete("/api/tasks/{task_id}")
+async def api_delete_task(task_id: str):
+    """删除已完成/失败的任务"""
+    task = task_manager.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if task.status in ('pending', 'running'):
+        raise HTTPException(status_code=400, detail="无法删除正在运行的任务")
+    task_manager.delete_task(task_id)
+    return {"status": "success", "message": "任务已删除"}
 
 
 @app.post("/api/predict-from-file")
@@ -394,6 +542,94 @@ async def cache_clear():
         return {"status": "success", "message": "缓存已清空"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==================== 预测结果存储 API ====================
+
+class SavePredictionRequest(BaseModel):
+    predict_task_id: str
+    year: int
+    threshold: float
+
+
+@app.post("/api/storage/save")
+async def api_save_prediction(request: SavePredictionRequest):
+    """存储当前预测结果 (prob_map + threshold → 分类 GeoTIFF)"""
+    task = task_manager.get_task(request.predict_task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail=f"任务 {request.predict_task_id} 不存在")
+    if task.status != 'completed':
+        raise HTTPException(status_code=400, detail=f"任务未完成 (当前: {task.status})")
+    if task.prob_map is None:
+        raise HTTPException(status_code=400, detail="任务无 prob_map 数据")
+
+    try:
+        result = storage_service.save_prediction(
+            prob_map=task.prob_map,
+            valid_mask=task.valid_mask,
+            bounds=task.bounds,
+            scale=task.scale,
+            year=request.year,
+            threshold=request.threshold,
+        )
+        return {"status": "success", "prediction": result}
+    except Exception as e:
+        logger.error(f"Save prediction failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/storage")
+async def api_list_predictions():
+    """列出所有已存储的预测结果"""
+    try:
+        predictions = storage_service.list_predictions()
+        return {"status": "success", "predictions": predictions}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/storage/{pred_id}")
+async def api_get_prediction(pred_id: str):
+    """获取已存储预测结果的叠加图"""
+    result = storage_service.get_prediction_overlay(pred_id)
+    if not result:
+        raise HTTPException(status_code=404, detail="预测结果不存在")
+    return {"status": "success", **result}
+
+
+@app.delete("/api/storage/{pred_id}")
+async def api_delete_prediction(pred_id: str):
+    """删除已存储的预测结果"""
+    deleted = storage_service.delete_prediction(pred_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="预测结果不存在")
+    return {"status": "success", "message": "已删除"}
+
+
+@app.get("/api/storage/{pred_id}/download")
+async def api_download_prediction(pred_id: str):
+    """下载单条预测结果的 GeoTIFF 文件"""
+    file_path = storage_service.get_prediction_file(pred_id)
+    if not file_path:
+        raise HTTPException(status_code=404, detail="预测结果不存在")
+    return FileResponse(
+        file_path,
+        media_type='image/tiff',
+        filename=os.path.basename(file_path),
+    )
+
+
+class RenameRequest(BaseModel):
+    name: str
+
+
+@app.put("/api/storage/{pred_id}/rename")
+async def api_rename_prediction(pred_id: str, request: RenameRequest):
+    """重命名预测记录"""
+    renamed = storage_service.rename_prediction(pred_id, request.name)
+    if not renamed:
+        raise HTTPException(status_code=404, detail="预测结果不存在")
+    return {"status": "success", "message": "已重命名"}
 
 
 # ==================== 静态文件服务 (前端) ====================

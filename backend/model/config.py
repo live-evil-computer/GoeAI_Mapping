@@ -23,7 +23,7 @@ class InferenceConfig:
     # --- 模型权重路径 ---
     MODEL_PATH = os.environ.get(
         'MODEL_PATH',
-        os.path.join(os.path.dirname(__file__), '..', 'weights', 'unet64_round7.pth')
+        os.path.join(os.path.dirname(__file__), '..', 'weights', 'unet64_V2_round5.pth')
     )
 
     # --- GEE 配置 ---
