@@ -28,7 +28,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from services.gee_service import fetch_embedding_imagery, initialize_gee
 from services.prediction_service import (
     predict_rice, get_model, fetch_embedding_preview,
-    download_imagery, predict_from_array, threshold_from_prob_map
+    download_imagery, predict_from_array, threshold_from_prob_map,
+    select_model, get_current_model_info, scan_architectures,
 )
 from services.cache_service import PatchCache
 from services.task_manager import TaskManager
@@ -619,6 +620,36 @@ async def api_download_prediction(pred_id: str):
     )
 
 
+# ==================== 模型选择 API ====================
+
+class ModelSelectRequest(BaseModel):
+    arch: str = Field(..., description="架构名称 (如 'unet')")
+    weight: str = Field(..., description="权重文件名 (如 'unet64_V3_round7.pth')")
+
+
+@app.get("/api/models")
+async def api_list_models():
+    """列出所有可用架构、权重及当前模型信息"""
+    architectures = scan_architectures()
+    current = get_current_model_info()
+    return {
+        "status": "success",
+        "architectures": architectures,
+        "current": current,
+    }
+
+
+@app.post("/api/models/select")
+async def api_select_model(request: ModelSelectRequest):
+    """切换当前模型架构和权重"""
+    try:
+        result = select_model(request.arch, request.weight)
+        return {"status": "success", "current": result}
+    except Exception as e:
+        logger.error(f"Model select failed: {e}", exc_info=True)
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 class RenameRequest(BaseModel):
     name: str
 
@@ -658,6 +689,6 @@ if __name__ == '__main__':
         "main:app",
         host="127.0.0.1",
         port=8000,
-        reload=True,
+        reload=False,
         log_level="info"
     )

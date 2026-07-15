@@ -8,23 +8,80 @@ import logging
 import numpy as np
 from typing import Dict, Optional, Tuple
 
-from model import load_model, run_inference, InferenceConfig
+from model import load_model, run_inference, InferenceConfig, scan_architectures
+
 from services.gee_service import fetch_embedding_imagery, fetch_embedding_rgb
 
 logger = logging.getLogger(__name__)
 
-# 全局模型缓存 (避免每次请求都重新加载)
-_model_cache = None
+# 全局模型缓存 (支持多架构/多权重)
+_model_cache: Dict[str, object] = {}
+_current_arch = InferenceConfig.DEFAULT_ARCH
+_current_weight = InferenceConfig.DEFAULT_WEIGHT
 
 
-def get_model():
-    """获取缓存的模型实例 (单例模式)"""
-    global _model_cache
-    if _model_cache is None:
-        logger.info("Loading UNet model for the first time...")
-        _model_cache = load_model()
+def get_model(arch_name: str = None, weight_name: str = None):
+    """
+    获取模型实例 (缓存)
+
+    Args:
+        arch_name: 架构名称，默认使用当前选中的架构
+        weight_name: 权重文件名，默认使用当前选中的权重
+
+    Returns:
+        加载好权重的模型
+    """
+    global _current_arch, _current_weight
+    if arch_name is None:
+        arch_name = _current_arch
+    if weight_name is None:
+        weight_name = _current_weight
+
+    cache_key = f"{arch_name}|{weight_name}"
+
+    if cache_key not in _model_cache:
+        logger.info(f"Loading model: {arch_name}/{weight_name}")
+        _model_cache[cache_key] = load_model(arch_name, weight_name)
         logger.info(f"Model loaded successfully on {InferenceConfig.DEVICE}")
-    return _model_cache
+
+    return _model_cache[cache_key]
+
+
+def select_model(arch_name: str, weight_name: str) -> Dict:
+    """
+    切换当前模型
+
+    Args:
+        arch_name: 架构名称 (如 'unet')
+        weight_name: 权重文件名 (如 'unet64_V3_round7.pth')
+
+    Returns:
+        dict: 切换结果信息
+    """
+    global _current_arch, _current_weight
+
+    # 预加载模型 (验证权重文件和架构兼容性)
+    cache_key = f"{arch_name}|{weight_name}"
+    if cache_key not in _model_cache:
+        get_model(arch_name, weight_name)
+
+    _current_arch = arch_name
+    _current_weight = weight_name
+    logger.info(f"Model switched to: {arch_name}/{weight_name}")
+
+    return {
+        'arch': arch_name,
+        'weight': weight_name,
+        'status': 'success'
+    }
+
+
+def get_current_model_info() -> Dict:
+    """获取当前模型信息"""
+    return {
+        'arch': _current_arch,
+        'weight': _current_weight,
+    }
 
 
 def _jet_rgba(prob_map: np.ndarray, alpha: float = 0.85) -> np.ndarray:

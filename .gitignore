@@ -6,7 +6,7 @@ __pycache__/
 .env
 
 # 模型权重 (用Git LFS或单独传输)
-backend/weights/*.pth
+backend/weights/
 
 # GEE服务账户密钥 (安全敏感)
 SERVICE_ACCOUNT_KEY/

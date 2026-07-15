@@ -20,10 +20,14 @@ class InferenceConfig:
     STRIDE = 128
     PROBABILITY_THRESHOLD = 0.5
 
-    # --- 模型权重路径 ---
+    # --- 模型选择 (v3.0: 架构 + 权重文件名) ---
+    DEFAULT_ARCH = os.environ.get('MODEL_ARCH', 'unet')
+    DEFAULT_WEIGHT = os.environ.get('MODEL_WEIGHT', 'unet64_V3_round7.pth')
+
+    # --- 模型权重路径 (旧版兼容) ---
     MODEL_PATH = os.environ.get(
         'MODEL_PATH',
-        os.path.join(os.path.dirname(__file__), '..', 'weights', 'unet64_V2_round5.pth')
+        os.path.join(os.path.dirname(__file__), '..', 'weights', 'unet', 'unet64_V3_round7.pth')
     )
 
     # --- GEE 配置 ---

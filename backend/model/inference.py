@@ -1,36 +1,58 @@
 """
 推理模块 - 滑动窗口推理，支持NumPy数组输入，无需文件路径依赖
 """
+import os
 import numpy as np
 import torch
 from tqdm import tqdm
 
 from .config import InferenceConfig
-from .unet import UNet
+from .registry import get_architecture_class, resolve_weight_path
 
 
-def load_model(model_path=None, device=None):
+def load_model(arch_name: str = None, weight_name: str = None, device=None):
     """
-    加载预训练UNet模型权重
+    动态加载模型 (通过注册表 + 权重目录扫描)
 
     Args:
-        model_path: 模型权重文件路径 (.pth)
+        arch_name: 架构名称 (如 'unet')，默认 InferenceConfig.DEFAULT_ARCH
+        weight_name: 权重文件名 (如 'unet64_V3_round7.pth')，默认 InferenceConfig.DEFAULT_WEIGHT
         device: 推理设备 (cpu/cuda)
 
     Returns:
-        model: 加载好权重的UNet模型 (eval模式)
+        model: 加载好权重的模型 (eval模式)
     """
-    if model_path is None:
-        model_path = InferenceConfig.MODEL_PATH
+    if arch_name is None:
+        arch_name = InferenceConfig.DEFAULT_ARCH
+    if weight_name is None:
+        weight_name = InferenceConfig.DEFAULT_WEIGHT
     if device is None:
         device = InferenceConfig.DEVICE
 
-    model = UNet(
+    # 获取架构类
+    model_class = get_architecture_class(arch_name)
+    if model_class is None:
+        raise ValueError(f"Unknown architecture: '{arch_name}'. Available: {get_architecture_class.__dict__.get('_registry', {}).keys()}")
+
+    # 解析权重路径
+    weight_path = resolve_weight_path(arch_name, weight_name)
+    if weight_path is None:
+        # 回退到旧版 MODEL_PATH
+        weight_path = InferenceConfig.MODEL_PATH
+        if not os.path.exists(weight_path):
+            raise FileNotFoundError(
+                f"Weight not found: tried '{arch_name}/{weight_name}' via registry "
+                f"and fallback '{weight_path}'"
+            )
+
+    # 创建模型实例
+    model = model_class(
         in_channels=InferenceConfig.IN_CHANNELS,
         num_classes=InferenceConfig.NUM_CLASSES
     ).to(device)
 
-    state_dict = torch.load(model_path, map_location=device)
+    # 加载权重
+    state_dict = torch.load(weight_path, map_location=device)
     model.load_state_dict(state_dict)
     model.eval()
 
@@ -42,7 +64,7 @@ def run_inference(model, image_array, patch_size=None, stride=None, device=None)
     对输入影像执行滑动窗口推理
 
     Args:
-        model: 加载好的UNet模型
+        model: 加载好的模型
         image_array: numpy数组, shape=(C, H, W), float32
         patch_size: 滑动窗口大小 (默认256)
         stride: 滑动步长 (默认128)
@@ -116,7 +138,7 @@ def run_inference_from_file(model, tif_path, output_path=None):
     从GeoTIFF文件读取影像并执行推理 (兼容原始接口)
 
     Args:
-        model: 加载好的UNet模型
+        model: 加载好的模型
         tif_path: 输入GeoTIFF文件路径
         output_path: 输出概率图保存路径 (可选)
 

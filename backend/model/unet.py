@@ -4,6 +4,8 @@ U-Net 模型定义 - 从原始训练代码中提取，仅保留模型结构
 import torch
 import torch.nn as nn
 
+from .registry import register_architecture
+
 
 class DoubleConv(nn.Module):
     """双重卷积块: (Conv -> BN -> ReLU) x 2"""
@@ -23,6 +25,7 @@ class DoubleConv(nn.Module):
         return self.double_conv(x)
 
 
+@register_architecture("unet")
 class UNet(nn.Module):
     """
     U-Net 语义分割模型

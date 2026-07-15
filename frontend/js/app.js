@@ -928,6 +928,118 @@ async function checkBackendHealth() {
     }
 }
 
+// ==================== 模型选择 ====================
+async function loadModelList() {
+    try {
+        const response = await fetch(`${API_BASE}/api/models`);
+        if (!response.ok) return;
+        const data = await response.json();
+
+        const archSelect = document.getElementById('archSelect');
+        const weightSelect = document.getElementById('weightSelect');
+
+        // 填充架构列表
+        archSelect.innerHTML = '';
+        for (const arch of data.architectures) {
+            const opt = document.createElement('option');
+            opt.value = arch.name;
+            opt.textContent = arch.name;
+            archSelect.appendChild(opt);
+        }
+
+        // 设置当前架构
+        if (data.current && data.current.arch) {
+            archSelect.value = data.current.arch;
+        }
+
+        // 根据当前架构填充权重列表
+        populateWeights(data.architectures, data.current);
+    } catch (e) {
+        console.warn('Load model list error:', e);
+        document.getElementById('archSelect').innerHTML = '<option value="">加载失败</option>';
+    }
+}
+
+function populateWeights(architectures, current) {
+    const weightSelect = document.getElementById('weightSelect');
+    const modelHint = document.getElementById('modelHint');
+    const currentArch = document.getElementById('archSelect').value;
+
+    weightSelect.innerHTML = '';
+
+    const arch = architectures.find(a => a.name === currentArch);
+    if (arch && arch.weights && arch.weights.length > 0) {
+        for (const w of arch.weights) {
+            const opt = document.createElement('option');
+            opt.value = w.filename;
+            opt.textContent = `${w.filename} (${w.size_mb}MB)`;
+            weightSelect.appendChild(opt);
+        }
+
+        // 设置当前权重
+        if (current && current.arch === currentArch && current.weight) {
+            weightSelect.value = current.weight;
+        }
+
+        modelHint.textContent = '选择架构和权重后自动切换';
+    } else {
+        weightSelect.innerHTML = '<option value="">暂无权重文件</option>';
+        modelHint.textContent = '该架构目录下无 .pth 权重文件';
+    }
+}
+
+async function onArchChange() {
+    // 架构切换后，重新获取完整列表以更新权重
+    try {
+        const response = await fetch(`${API_BASE}/api/models`);
+        if (!response.ok) return;
+        const data = await response.json();
+        populateWeights(data.architectures, data.current);
+        // 自动选择
+        await selectModel();
+    } catch (e) {
+        console.warn('Arch change error:', e);
+    }
+}
+
+async function onWeightChange() {
+    await selectModel();
+}
+
+async function selectModel() {
+    const arch = document.getElementById('archSelect').value;
+    const weight = document.getElementById('weightSelect').value;
+    if (!arch || !weight) return;
+
+    const modelHint = document.getElementById('modelHint');
+    modelHint.textContent = '切换模型中...';
+    modelHint.style.color = '#ff9800';
+
+    try {
+        const response = await fetch(`${API_BASE}/api/models/select`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ arch, weight })
+        });
+
+        if (!response.ok) {
+            const err = await response.json().catch(() => ({}));
+            throw new Error(err.detail || `HTTP ${response.status}`);
+        }
+
+        const result = await response.json();
+        if (result.status === 'success') {
+            modelHint.textContent = `当前: ${arch}/${weight}`;
+            modelHint.style.color = '#2e7d32';
+            console.log(`Model switched to: ${arch}/${weight}`);
+        }
+    } catch (error) {
+        console.error('Model select error:', error);
+        modelHint.textContent = `切换失败: ${error.message}`;
+        modelHint.style.color = '#c62828';
+    }
+}
+
 // ==================== 预测结果存储 ====================
 let storedLayer = null;       // 已存储结果叠加图层
 let activeStoredId = null;   // 当前显示的已存储结果 ID
@@ -1123,6 +1235,7 @@ document.addEventListener('DOMContentLoaded', function() {
     document.getElementById('saveResultBtn').addEventListener('click', savePrediction);
 
     checkBackendHealth();
+    loadModelList();
     loadStoredList();
     console.log('GeoAI Rice Mapping initialized (GEE layout), API:', API_BASE);
 });
