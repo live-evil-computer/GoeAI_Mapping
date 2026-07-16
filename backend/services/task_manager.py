@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 class TaskInfo:
     """单个任务的状态信息"""
     task_id: str
-    task_type: str                        # 'download' | 'predict'
+    task_type: str                        # 'download' | 'predict' | 'preview' | 'training_data_gen'
     description: str
     status: str = 'pending'               # 'pending' | 'running' | 'completed' | 'failed' | 'timeout'
     progress: float = 0.0                 # 0.0 - 1.0
@@ -250,6 +250,101 @@ class TaskManager:
                     task.completed_at = time.time()
 
         future = self._executor.submit(_do_predict)
+        with self._lock:
+            self._futures[task_id] = future
+            self._cleanup_completed()
+
+    def submit_training_data_gen(self, task_id: str, geojson: Dict, year: int,
+                                  date_start: str, date_end: str,
+                                  sources: list, dataset_name: str = None,
+                                  training_image_source: str = 'EMBEDDING_V1'):
+        """提交训练数据准备任务到线程池"""
+        task = self._tasks.get(task_id)
+        if not task:
+            logger.error(f"submit_training_data_gen: task {task_id} not found")
+            return
+
+        def _do_data_gen():
+            try:
+                from services.gee_service import initialize_gee
+                from training.data_prep import prepare_training_data
+
+                initialize_gee()
+
+                with self._lock:
+                    task.status = 'running'
+                    task.started_at = time.time()
+
+                def progress_cb(current, total, message=''):
+                    self.update_progress(task_id, current, total, message)
+
+                result = prepare_training_data(
+                    geojson, year, date_start, date_end, sources,
+                    dataset_name=dataset_name,
+                    training_image_source=training_image_source,
+                    progress_callback=progress_cb,
+                )
+
+                with self._lock:
+                    task.result = result
+                    task.status = 'completed'
+                    task.progress = 1.0
+                    task.progress_message = f'完成: {result["num_patches"]} patches'
+                    task.completed_at = time.time()
+                logger.info(f"Training data gen {task_id} completed: {result}")
+
+            except Exception as e:
+                logger.error(f"Training data gen {task_id} failed: {e}", exc_info=True)
+                with self._lock:
+                    task.status = 'failed'
+                    task.error = str(e)
+                    task.completed_at = time.time()
+
+        future = self._executor.submit(_do_data_gen)
+        with self._lock:
+            self._futures[task_id] = future
+            self._cleanup_completed()
+
+    def submit_label_preview(self, task_id: str, geojson: Dict, year: int,
+                              date_start: str, date_end: str, sources: list):
+        """提交伪标签预览任务到线程池"""
+        task = self._tasks.get(task_id)
+        if not task:
+            logger.error(f"submit_label_preview: task {task_id} not found")
+            return
+
+        def _do_preview():
+            try:
+                from services.gee_service import initialize_gee
+                from training.data_prep import generate_label_preview
+
+                initialize_gee()
+
+                with self._lock:
+                    task.status = 'running'
+                    task.started_at = time.time()
+
+                self.update_progress(task_id, 1, 3, '计算伪标签...')
+                result = generate_label_preview(
+                    geojson, year, date_start, date_end, sources
+                )
+
+                with self._lock:
+                    task.result = result
+                    task.status = 'completed'
+                    task.progress = 1.0
+                    task.progress_message = '预览完成'
+                    task.completed_at = time.time()
+                logger.info(f"Label preview {task_id} completed")
+
+            except Exception as e:
+                logger.error(f"Label preview {task_id} failed: {e}", exc_info=True)
+                with self._lock:
+                    task.status = 'failed'
+                    task.error = str(e)
+                    task.completed_at = time.time()
+
+        future = self._executor.submit(_do_preview)
         with self._lock:
             self._futures[task_id] = future
             self._cleanup_completed()

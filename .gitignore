@@ -17,6 +17,12 @@ cache/
 *.npy
 *.tif
 
+# 训练数据目录 (保留目录结构，忽略patch文件)
+!backend/training_data/datasets.json
+backend/training_data/*_image_patches/*.tif
+backend/training_data/*_label_patches/*.tif
+backend/training_data/*_label_pseudo/*.tif
+
 # 存储数据 (预测结果)
 backend/storage/
 

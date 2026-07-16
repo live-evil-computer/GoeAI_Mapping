@@ -13,7 +13,8 @@ let map = null;
 let drawnItems = null;
 let currentROI = null;
 let currentLayer = null;
-let predictionLayer = null;
+let predictionHeatmapLayer = null;
+let predictionBinaryLayer = null;
 let embeddingLayer = null;
 let baseLayers = {};
 let currentBaseLayer = null;
@@ -267,7 +268,8 @@ function clearDrawing() {
     drawnItems.clearLayers();
     currentROI = null;
     currentLayer = null;
-    if (predictionLayer) { map.removeLayer(predictionLayer); predictionLayer = null; }
+    if (predictionHeatmapLayer) { map.removeLayer(predictionHeatmapLayer); predictionHeatmapLayer = null; }
+    if (predictionBinaryLayer) { map.removeLayer(predictionBinaryLayer); predictionBinaryLayer = null; }
     if (embeddingLayer) { map.removeLayer(embeddingLayer); embeddingLayer = null; }
     document.getElementById('roiSection').style.display = 'none';
     document.getElementById('previewBtn').disabled = true;
@@ -333,7 +335,8 @@ function initBasemapSwitch() {
             currentBaseLayer = baseLayers[val];
             currentBaseLayer.addTo(map);
             if (embeddingLayer) embeddingLayer.bringToFront();
-            if (predictionLayer) predictionLayer.bringToFront();
+            if (predictionHeatmapLayer) predictionHeatmapLayer.bringToFront();
+            if (predictionBinaryLayer) predictionBinaryLayer.bringToFront();
         });
     });
 }
@@ -350,11 +353,14 @@ function initOpacitySlider() {
         const target = layerSelect.value;
         if (target === 'embedding' && embeddingLayer) {
             embeddingLayer.setOpacity(opacity);
-        } else if (target === 'prediction' && predictionLayer) {
-            predictionLayer.setOpacity(opacity);
+        } else if (target === 'prediction' && predictionHeatmapLayer) {
+            predictionHeatmapLayer.setOpacity(opacity);
+        } else if (target === 'binary' && predictionBinaryLayer) {
+            predictionBinaryLayer.setOpacity(opacity);
         } else if (target === 'all') {
             if (embeddingLayer) embeddingLayer.setOpacity(opacity);
-            if (predictionLayer) predictionLayer.setOpacity(opacity);
+            if (predictionHeatmapLayer) predictionHeatmapLayer.setOpacity(opacity);
+            if (predictionBinaryLayer) predictionBinaryLayer.setOpacity(opacity);
         }
     });
 
@@ -362,7 +368,8 @@ function initOpacitySlider() {
         const target = this.value;
         let opacity = 0.7;
         if (target === 'embedding' && embeddingLayer) opacity = embeddingLayer.options.opacity || 0.7;
-        else if (target === 'prediction' && predictionLayer) opacity = predictionLayer.options.opacity || 0.7;
+        else if (target === 'prediction' && predictionHeatmapLayer) opacity = predictionHeatmapLayer.options.opacity || 0.7;
+        else if (target === 'binary' && predictionBinaryLayer) opacity = predictionBinaryLayer.options.opacity || 0.7;
         const pct = Math.round(opacity * 100);
         slider.value = pct;
         display.textContent = pct + '%';
@@ -407,13 +414,15 @@ function setViewMode(mode) {
     document.getElementById('viewBinaryBtn').classList.toggle('active', mode === 'binary');
 }
 
-// ==================== 应用阈值 (无需重新推理) ====================
+// ==================== 应用阈值 (无需重新推理, 非阻塞) ====================
 async function applyThreshold(mode) {
     if (!currentPredictTaskId) return;
     const threshold = parseFloat(document.getElementById('thresholdSlider').value);
 
-    showLoading(mode === 'heatmap' ? '生成热力图...' : '应用阈值分类...', `阈值: ${threshold.toFixed(2)}`);
-    setStatus('working', '更新中...');
+    // 非阻塞: 仅状态栏 + 阈值旁小 spinner
+    const spinner = document.getElementById('thresholdSpinner');
+    if (spinner) spinner.style.display = 'inline';
+    setStatus('working', mode === 'heatmap' ? '生成热力图...' : `阈值 ${threshold.toFixed(2)}`);
 
     try {
         const response = await fetch(`${API_BASE}/api/threshold-from-task`, {
@@ -433,22 +442,42 @@ async function applyThreshold(mode) {
 
         const result = await response.json();
         if (result.status === 'success') {
-            // 更新预测图层 (不重置 embedding)
-            if (predictionLayer) map.removeLayer(predictionLayer);
-            if (result.prediction_image && result.bounds) {
-                const imageUrl = `data:image/png;base64,${result.prediction_image}`;
-                const bounds = [
-                    [result.bounds.south, result.bounds.west],
-                    [result.bounds.north, result.bounds.east]
-                ];
-                const opacityVal = parseInt(document.getElementById('opacitySlider').value) / 100;
-                predictionLayer = L.imageOverlay(imageUrl, bounds, {
-                    opacity: opacityVal,
-                    interactive: false
-                }).addTo(map);
-                predictionLayer.bringToFront();
+            if (mode === 'heatmap') {
+                // 更新热力图图层 (不变动二元分类图层)
+                if (predictionHeatmapLayer) map.removeLayer(predictionHeatmapLayer);
+                if (result.prediction_image && result.bounds) {
+                    const imageUrl = `data:image/png;base64,${result.prediction_image}`;
+                    const bounds = [
+                        [result.bounds.south, result.bounds.west],
+                        [result.bounds.north, result.bounds.east]
+                    ];
+                    const opacityVal = parseInt(document.getElementById('opacitySlider').value) / 100;
+                    predictionHeatmapLayer = L.imageOverlay(imageUrl, bounds, {
+                        opacity: opacityVal,
+                        interactive: false
+                    }).addTo(map);
+                    predictionHeatmapLayer.bringToFront();
+                    if (predictionBinaryLayer) predictionBinaryLayer.bringToFront();
+                }
+            } else {
+                // 更新二元分类图层 (不变动热力图图层)
+                if (predictionBinaryLayer) map.removeLayer(predictionBinaryLayer);
+                if (result.prediction_image && result.bounds) {
+                    const imageUrl = `data:image/png;base64,${result.prediction_image}`;
+                    const bounds = [
+                        [result.bounds.south, result.bounds.west],
+                        [result.bounds.north, result.bounds.east]
+                    ];
+                    const opacityVal = parseInt(document.getElementById('opacitySlider').value) / 100;
+                    predictionBinaryLayer = L.imageOverlay(imageUrl, bounds, {
+                        opacity: opacityVal,
+                        interactive: false
+                    }).addTo(map);
+                    predictionBinaryLayer.bringToFront();
+                }
             }
-            // 更新统计
+
+            updateLayerPanel();
             updateResultStats(result);
             setStatus('success', mode === 'heatmap' ? '热力图' : `阈值 ${threshold.toFixed(2)}`);
         } else {
@@ -458,7 +487,7 @@ async function applyThreshold(mode) {
         console.error('Apply threshold error:', error);
         setStatus('error', '更新失败');
     } finally {
-        hideLoading();
+        if (spinner) spinner.style.display = 'none';
     }
 }
 
@@ -513,7 +542,8 @@ async function fetchEmbedding() {
     setViewMode('heatmap');
     document.getElementById('predictBtn').disabled = true;
     document.getElementById('saveResultBtn').disabled = true;
-    if (predictionLayer) { map.removeLayer(predictionLayer); predictionLayer = null; }
+    if (predictionHeatmapLayer) { map.removeLayer(predictionHeatmapLayer); predictionHeatmapLayer = null; }
+    if (predictionBinaryLayer) { map.removeLayer(predictionBinaryLayer); predictionBinaryLayer = null; }
 
     // 显示任务面板
     document.getElementById('tasksSection').classList.remove('collapsible-hidden');
@@ -739,7 +769,8 @@ function displayEmbeddingResult(result) {
         }).addTo(map);
 
         embeddingLayer.bringToFront();
-        if (predictionLayer) predictionLayer.bringToFront();
+        if (predictionHeatmapLayer) predictionHeatmapLayer.bringToFront();
+        if (predictionBinaryLayer) predictionBinaryLayer.bringToFront();
         map.fitBounds(bounds, { padding: [80, 80] });
 
         updateLayerPanel();
@@ -750,7 +781,6 @@ function displayEmbeddingResult(result) {
 
 // ==================== 显示预测结果 ====================
 function displayPredictionResult(result) {
-    // 显示Embedding图层
     if (result.embedding_image && result.bounds) {
         if (embeddingLayer) map.removeLayer(embeddingLayer);
         const embUrl = `data:image/png;base64,${result.embedding_image}`;
@@ -764,8 +794,9 @@ function displayPredictionResult(result) {
         }).addTo(map);
     }
 
-    // 显示预测图层 (热力图)
-    if (predictionLayer) map.removeLayer(predictionLayer);
+    // 显示热力图图层 (默认)
+    if (predictionHeatmapLayer) map.removeLayer(predictionHeatmapLayer);
+    predictionHeatmapLayer = null;
 
     if (result.prediction_image && result.bounds) {
         const imageUrl = `data:image/png;base64,${result.prediction_image}`;
@@ -773,26 +804,24 @@ function displayPredictionResult(result) {
             [result.bounds.south, result.bounds.west],
             [result.bounds.north, result.bounds.east]
         ];
-
         const opacityVal = parseInt(document.getElementById('opacitySlider').value) / 100;
-
-        predictionLayer = L.imageOverlay(imageUrl, bounds, {
+        predictionHeatmapLayer = L.imageOverlay(imageUrl, bounds, {
             opacity: opacityVal,
             interactive: false
         }).addTo(map);
-
-        predictionLayer.bringToFront();
+        predictionHeatmapLayer.bringToFront();
         map.fitBounds(bounds, { padding: [80, 80] });
-
-        updateLayerPanel();
-        document.getElementById('rightPanel').classList.remove('collapsed');
     }
 
-    // 显示预测结果分区
+    // 清空旧的二元分类图层 (预测完成后需重新点击分类)
+    if (predictionBinaryLayer) { map.removeLayer(predictionBinaryLayer); predictionBinaryLayer = null; }
+
+    updateLayerPanel();
+    document.getElementById('rightPanel').classList.remove('collapsed');
+
     const section = document.getElementById('resultSection');
     section.classList.remove('collapsible-hidden');
     section.classList.remove('collapsed');
-
     updateResultStats(result);
 }
 
@@ -839,23 +868,27 @@ function updateLayerPanel() {
         `;
     }
 
-    if (predictionLayer) {
-        const predDesc = currentViewMode === 'heatmap'
-            ? '概率热力图 (蓝→红)'
-            : '绿色 = 水稻区域';
-        const predName = currentViewMode === 'heatmap'
-            ? '🌡️ 概率热力图'
-            : '🌾 水稻预测结果';
+    if (predictionHeatmapLayer) {
         html += `
             <label class="layer-item">
-                <input type="checkbox" id="togglePrediction" checked>
-                <span class="layer-name">${predName}</span>
-                <span class="layer-desc">${predDesc}</span>
+                <input type="checkbox" id="toggleHeatmap" checked>
+                <span class="layer-name">🌡️ 概率热力图</span>
+                <span class="layer-desc">概率热力图 (蓝→红)</span>
             </label>
         `;
     }
 
-    if (!embeddingLayer && !predictionLayer) {
+    if (predictionBinaryLayer) {
+        html += `
+            <label class="layer-item">
+                <input type="checkbox" id="toggleBinary" checked>
+                <span class="layer-name">🌾 水稻预测结果</span>
+                <span class="layer-desc">绿色 = 水稻区域</span>
+            </label>
+        `;
+    }
+
+    if (!embeddingLayer && !predictionHeatmapLayer && !predictionBinaryLayer) {
         html = '<div class="layer-item-empty">暂无图层</div>';
     }
 
@@ -866,20 +899,33 @@ function updateLayerPanel() {
             if (this.checked) {
                 embeddingLayer.addTo(map);
                 embeddingLayer.bringToFront();
-                if (predictionLayer) predictionLayer.bringToFront();
+                if (predictionHeatmapLayer) predictionHeatmapLayer.bringToFront();
+                if (predictionBinaryLayer) predictionBinaryLayer.bringToFront();
             } else {
                 map.removeLayer(embeddingLayer);
             }
         });
     }
 
-    if (predictionLayer) {
-        document.getElementById('togglePrediction').addEventListener('change', function() {
+    if (predictionHeatmapLayer) {
+        document.getElementById('toggleHeatmap').addEventListener('change', function() {
             if (this.checked) {
-                predictionLayer.addTo(map);
-                predictionLayer.bringToFront();
+                predictionHeatmapLayer.addTo(map);
+                predictionHeatmapLayer.bringToFront();
+                if (predictionBinaryLayer) predictionBinaryLayer.bringToFront();
             } else {
-                map.removeLayer(predictionLayer);
+                map.removeLayer(predictionHeatmapLayer);
+            }
+        });
+    }
+
+    if (predictionBinaryLayer) {
+        document.getElementById('toggleBinary').addEventListener('change', function() {
+            if (this.checked) {
+                predictionBinaryLayer.addTo(map);
+                predictionBinaryLayer.bringToFront();
+            } else {
+                map.removeLayer(predictionBinaryLayer);
             }
         });
     }
@@ -887,7 +933,8 @@ function updateLayerPanel() {
     const select = document.getElementById('opacityLayerSelect');
     let options = '<option value="all">全部图层</option>';
     if (embeddingLayer) options += '<option value="embedding">Embedding</option>';
-    if (predictionLayer) options += '<option value="prediction">预测结果</option>';
+    if (predictionHeatmapLayer) options += '<option value="prediction">概率热力图</option>';
+    if (predictionBinaryLayer) options += '<option value="binary">水稻分类</option>';
     select.innerHTML = options;
 }
 

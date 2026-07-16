@@ -1,0 +1,481 @@
+/**
+ * GeoAI Rice Mapping - 训练模式前端
+ * 
+ * 功能:
+ *   1. 绘制训练 ROI
+ *   2. 预览 TriMask-RVW 伪标签
+ *   3. 下载训练数据 (Embedding + 伪标签 → 256×256 patch)
+ *   4. 管理已准备的数据集
+ */
+const API_BASE = (window.location.origin === 'null' || window.location.origin === 'file://')
+    ? 'http://localhost:8000'
+    : window.location.origin;
+
+// ==================== 状态 ====================
+let map = null;
+let drawnItems = null;
+let currentROI = null;
+let currentLayer = null;
+let baseLayers = {};
+let currentBaseLayer = null;
+let drawHandler = null;
+let labelPreviewLayer = null;
+let pollingTimer = null;
+let activeTasks = new Set();
+
+// ==================== 地图初始化 ====================
+function initMap() {
+    map = L.map('map', {
+        center: [39.2, -122.0],
+        zoom: 12,
+        zoomControl: false,
+        worldCopyJump: true,
+    });
+
+    baseLayers.satellite = L.tileLayer(
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        { attribution: 'Esri', maxZoom: 19 }
+    );
+    baseLayers.street = L.tileLayer(
+        'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+        { attribution: 'OSM', maxZoom: 19 }
+    );
+    baseLayers.terrain = L.tileLayer(
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Terrain_Base/MapServer/tile/{z}/{y}/{x}',
+        { attribution: 'Esri', maxZoom: 13 }
+    );
+
+    currentBaseLayer = baseLayers.satellite;
+    currentBaseLayer.addTo(map);
+
+    L.control.zoom({ position: 'bottomright' }).addTo(map);
+    L.control.scale({ position: 'bottomright', imperial: false }).addTo(map);
+
+    drawnItems = new L.FeatureGroup();
+    map.addLayer(drawnItems);
+
+    map.on('mousemove', function(e) {
+        document.getElementById('lngDisplay').textContent = e.latlng.lng.toFixed(4) + '°';
+        document.getElementById('latDisplay').textContent = e.latlng.lat.toFixed(4) + '°';
+    });
+    map.on('zoomend', function() {
+        document.getElementById('zoomDisplay').textContent = map.getZoom();
+    });
+    document.getElementById('zoomDisplay').textContent = map.getZoom();
+}
+
+// ==================== ROI 绘制 ====================
+function initDrawTools() {
+    document.getElementById('drawRectangle').addEventListener('click', function() {
+        if (drawHandler) drawHandler.disable();
+        drawHandler = new L.Draw.Rectangle(map, {
+            shapeOptions: { color: '#e65100', fillColor: '#e65100', fillOpacity: 0.1, weight: 2 }
+        });
+        drawHandler.enable();
+        setActiveDrawBtn(this);
+    });
+
+    document.getElementById('drawPolygon').addEventListener('click', function() {
+        if (drawHandler) drawHandler.disable();
+        drawHandler = new L.Draw.Polygon(map, {
+            allowIntersection: false,
+            shapeOptions: { color: '#e65100', fillColor: '#e65100', fillOpacity: 0.1, weight: 2 }
+        });
+        drawHandler.enable();
+        setActiveDrawBtn(this);
+    });
+
+    document.getElementById('clearDrawing').addEventListener('click', function() {
+        clearAll();
+    });
+
+    map.on(L.Draw.Event.CREATED, function(e) {
+        drawnItems.clearLayers();
+        currentLayer = e.layer;
+        drawnItems.addLayer(currentLayer);
+        currentROI = currentLayer.toGeoJSON().geometry;
+        updateROIInfo(currentROI);
+
+        document.getElementById('previewLabelsBtn').disabled = false;
+        document.getElementById('prepareDataBtn').disabled = false;
+        document.getElementById('actionHint').textContent = '可预览伪标签或下载训练数据';
+        document.getElementById('actionHint').style.color = '#aaa';
+        document.getElementById('nameGroup').style.display = 'block';
+
+        map.fitBounds(currentLayer.getBounds(), { padding: [80, 80] });
+    });
+}
+
+function setActiveDrawBtn(activeBtn) {
+    document.querySelectorAll('.left-panel .tool-btn').forEach(b => b.classList.remove('active'));
+    if (activeBtn) activeBtn.classList.add('active');
+}
+
+function clearAll() {
+    drawnItems.clearLayers();
+    currentROI = null;
+    currentLayer = null;
+    if (labelPreviewLayer) { map.removeLayer(labelPreviewLayer); labelPreviewLayer = null; }
+    document.getElementById('roiSection').style.display = 'none';
+    document.getElementById('previewLabelsBtn').disabled = true;
+    document.getElementById('prepareDataBtn').disabled = true;
+    document.getElementById('actionHint').textContent = '请先绘制训练 ROI 区域';
+    document.getElementById('actionHint').style.color = '#aaa';
+    document.getElementById('nameGroup').style.display = 'none';
+    document.getElementById('labelPreviewSection').classList.add('collapsible-hidden');
+    document.getElementById('labelPreviewBox').innerHTML = '';
+    document.getElementById('labelStats').innerHTML = '';
+    stopPolling();
+    if (drawHandler) { drawHandler.disable(); drawHandler = null; }
+}
+
+// ==================== ROI 信息 ====================
+function updateROIInfo(geojson) {
+    const coords = geojson.coordinates[0];
+    let lats = coords.map(c => c[1]);
+    let lngs = coords.map(c => c[0]);
+    const north = Math.max(...lats);
+    const south = Math.min(...lats);
+    const east = Math.max(...lngs);
+    const west = Math.min(...lngs);
+    const areaKm2 = calculatePolygonArea(coords);
+
+    document.getElementById('roiSection').style.display = 'block';
+    document.getElementById('roiInfo').innerHTML = `
+        <div class="info-row"><span class="info-label">北 N</span><span class="info-value">${north.toFixed(4)}°</span></div>
+        <div class="info-row"><span class="info-label">南 S</span><span class="info-value">${south.toFixed(4)}°</span></div>
+        <div class="info-row"><span class="info-label">东 E</span><span class="info-value">${east.toFixed(4)}°</span></div>
+        <div class="info-row"><span class="info-label">西 W</span><span class="info-value">${west.toFixed(4)}°</span></div>
+        <div class="info-row"><span class="info-label">面积</span><span class="info-value">${areaKm2.toFixed(2)} km²</span></div>
+    `;
+}
+
+function calculatePolygonArea(coords) {
+    let area = 0;
+    const R = 6371;
+    for (let i = 0; i < coords.length - 1; i++) {
+        const [lng1, lat1] = coords[i];
+        const [lng2, lat2] = coords[i + 1];
+        area += toRad(lng2 - lng1) * (2 + Math.sin(toRad(lat1)) + Math.sin(toRad(lat2)));
+    }
+    return Math.abs(area * R * R / 2);
+}
+
+function toRad(deg) { return deg * Math.PI / 180; }
+
+// ==================== 底图切换 ====================
+function initBasemapSwitch() {
+    document.querySelectorAll('input[name="basemap"]').forEach(radio => {
+        radio.addEventListener('change', function() {
+            map.removeLayer(currentBaseLayer);
+            currentBaseLayer = baseLayers[this.value];
+            currentBaseLayer.addTo(map);
+            if (labelPreviewLayer) labelPreviewLayer.bringToFront();
+        });
+    });
+}
+
+// ==================== 分区折叠 ====================
+function initSectionToggles() {
+    document.querySelectorAll('.section-header').forEach(header => {
+        header.addEventListener('click', function() {
+            const section = this.closest('.panel-section');
+            if (section && !section.classList.contains('collapsible-hidden')) {
+                section.classList.toggle('collapsed');
+            }
+        });
+    });
+}
+
+// ==================== 面板切换 ====================
+function initPanelToggles() {
+    document.getElementById('leftPanelToggle').addEventListener('click', function() {
+        document.getElementById('leftPanel').classList.toggle('collapsed');
+    });
+}
+
+// ==================== 伪标签预览 ====================
+function renderLabelPreview(result) {
+    const s = result.label_stats;
+    document.getElementById('labelStats').innerHTML = `
+        <div class="stat-row"><span>水稻 (class=1)</span><span class="stat-val" style="color:#2e7d32;">${(s.rice || 0).toLocaleString()} (${s.rice_pct || 0}%)</span></div>
+        <div class="stat-row"><span>不确定 (class=2)</span><span class="stat-val" style="color:#f9a825;">${(s.uncertain || 0).toLocaleString()} (${s.uncertain_pct || 0}%)</span></div>
+        <div class="stat-row"><span>非水稻 (class=0)</span><span class="stat-val" style="color:#9e9e9e;">${(s.non_rice || 0).toLocaleString()} (${s.non_rice_pct || 0}%)</span></div>
+        <div class="stat-row"><span>总像元</span><span class="stat-val">${(s.total || 0).toLocaleString()}</span></div>
+    `;
+
+    if (result.label_image && result.bounds) {
+        document.getElementById('labelPreviewBox').innerHTML = `
+            <img src="data:image/png;base64,${result.label_image}" alt="伪标签预览" />
+        `;
+
+        if (labelPreviewLayer) map.removeLayer(labelPreviewLayer);
+        const bounds = [[result.bounds.south, result.bounds.west], [result.bounds.north, result.bounds.east]];
+        labelPreviewLayer = L.imageOverlay(`data:image/png;base64,${result.label_image}`, bounds, {
+            opacity: 0.7, interactive: false
+        }).addTo(map);
+        labelPreviewLayer.bringToFront();
+    }
+
+    document.getElementById('labelPreviewSection').classList.remove('collapsible-hidden');
+    document.getElementById('labelPreviewSection').classList.remove('collapsed');
+}
+
+async function previewLabels() {
+    if (!currentROI) return;
+
+    const year = parseInt(document.getElementById('yearSelect').value);
+    const dateStart = document.getElementById('dateStart').value.trim();
+    const dateEnd = document.getElementById('dateEnd').value.trim();
+    const sources = getSelectedSources();
+
+    if (!dateStart || !dateEnd) {
+        alert('请填写水稻移栽期日期范围');
+        return;
+    }
+    if (sources.length === 0) {
+        alert('请至少选择一个卫星源');
+        return;
+    }
+
+    document.getElementById('tasksSection').classList.remove('collapsible-hidden');
+    expandSection('tasks');
+    setStatus('working', '提交伪标签预览任务...');
+
+    try {
+        const resp = await fetch(`${API_BASE}/api/training/preview-labels`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                geojson: { type: currentROI.type, coordinates: currentROI.coordinates },
+                year, date_start: dateStart, date_end: dateEnd, sources
+            })
+        });
+
+        if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            throw new Error(err.detail || `HTTP ${resp.status}`);
+        }
+
+        const { task_id } = await resp.json();
+        activeTasks.add(task_id);
+        startPolling();
+        setStatus('working', '计算伪标签...');
+    } catch (e) {
+        console.error('Preview labels error:', e);
+        setStatus('error', '提交预览失败');
+        alert(`预览提交失败: ${e.message}`);
+    }
+}
+
+// ==================== 下载训练数据 ====================
+async function prepareTrainingData() {
+    if (!currentROI) return;
+
+    const year = parseInt(document.getElementById('yearSelect').value);
+    const dateStart = document.getElementById('dateStart').value.trim();
+    const dateEnd = document.getElementById('dateEnd').value.trim();
+    const sources = getSelectedSources();
+    let datasetName = document.getElementById('datasetName').value.trim() || null;
+    const trainingImage = document.getElementById('trainingImageSelect')?.value || 'EMBEDDING_V1';
+
+    if (!dateStart || !dateEnd) {
+        alert('请填写水稻移栽期日期范围');
+        return;
+    }
+    if (sources.length === 0) {
+        alert('请至少选择一个卫星源');
+        return;
+    }
+
+    document.getElementById('tasksSection').classList.remove('collapsible-hidden');
+    expandSection('tasks');
+    setStatus('working', '提交数据准备任务...');
+
+    try {
+        const resp = await fetch(`${API_BASE}/api/training/prepare-data`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                geojson: { type: currentROI.type, coordinates: currentROI.coordinates },
+                year, date_start: dateStart, date_end: dateEnd, sources,
+                training_image: trainingImage,
+                dataset_name: datasetName
+            })
+        });
+
+        if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            throw new Error(err.detail || `HTTP ${resp.status}`);
+        }
+
+        const result = await resp.json();
+        activeTasks.add(result.task_id);
+        startPolling();
+        setStatus('working', '数据准备中...');
+        document.getElementById('actionHint').textContent = '训练数据准备中，请等待...';
+        document.getElementById('actionHint').style.color = '#ff9800';
+    } catch (e) {
+        console.error('Prepare data error:', e);
+        setStatus('error', '提交失败');
+        alert(`提交失败: ${e.message}`);
+    }
+}
+
+function getSelectedSources() {
+    const checks = document.querySelectorAll('.source-check input[type="checkbox"]:checked');
+    return Array.from(checks).map(c => c.value);
+}
+
+// ==================== 任务轮询 ====================
+function startPolling() {
+    if (pollingTimer) return;
+    pollingTimer = setInterval(pollTasks, 2000);
+    pollTasks();
+}
+
+function stopPolling() {
+    if (pollingTimer) { clearInterval(pollingTimer); pollingTimer = null; }
+}
+
+async function pollTasks() {
+    try {
+        const resp = await fetch(`${API_BASE}/api/tasks`);
+        if (!resp.ok) return;
+        const data = await resp.json();
+        renderTaskList(data.tasks);
+
+        for (const task of data.tasks) {
+            if (activeTasks.has(task.task_id)) {
+                if (task.status === 'completed') {
+                    activeTasks.delete(task.task_id);
+                    onTaskCompleted(task);
+                } else if (task.status === 'failed' || task.status === 'timeout') {
+                    activeTasks.delete(task.task_id);
+                    onTaskFailed(task);
+                }
+            }
+        }
+        if (activeTasks.size === 0) stopPolling();
+    } catch (e) { console.warn('Poll error:', e); }
+}
+
+function onTaskCompleted(task) {
+    if (task.task_type === 'training_label_preview' && task.result) {
+        renderLabelPreview(task.result);
+        setStatus('success', '伪标签预览完成');
+    } else if (task.task_type === 'training_data_gen' && task.result) {
+        setStatus('success', `完成: ${task.result.num_patches} patches`);
+        document.getElementById('actionHint').textContent = `数据已准备: ${task.result.dataset_name}`;
+        document.getElementById('actionHint').style.color = '#2e7d32';
+        loadDatasetList();
+    }
+}
+
+function onTaskFailed(task) {
+    setStatus('error', task.error || '任务失败');
+    document.getElementById('actionHint').textContent = `失败: ${task.error || ''}`;
+    document.getElementById('actionHint').style.color = '#c62828';
+    alert(`任务失败: ${task.error || '未知错误'}`);
+}
+
+// ==================== 任务列表渲染 ====================
+function renderTaskList(tasks) {
+    const container = document.getElementById('taskList');
+    if (!tasks || tasks.length === 0) {
+        container.innerHTML = '<div class="task-empty">暂无任务</div>';
+        return;
+    }
+
+    const statusIcons = { pending: '⏳', running: '🔄', completed: '✅', failed: '❌', timeout: '⏱️' };
+
+    container.innerHTML = tasks.map(task => {
+        const icon = statusIcons[task.status] || '❓';
+        const pct = Math.round((task.progress || 0) * 100);
+        let bar = '';
+        if (task.status === 'running') {
+            bar = `<div class="task-progress-bar"><div class="task-progress-fill" style="width:${pct}%"></div></div>
+                   <div class="task-progress-text">${task.progress_message || ''}</div>`;
+        } else if (task.status === 'failed') {
+            bar = `<div class="task-error-text">${task.error || ''}</div>`;
+        }
+        return `<div class="task-item task-status-${task.status}">
+            <div class="task-item-header">
+                <span>${icon}</span><span>${task.description}</span>
+            </div>${bar}
+        </div>`;
+    }).join('');
+}
+
+// ==================== 数据集列表 ====================
+async function loadDatasetList() {
+    try {
+        const resp = await fetch(`${API_BASE}/api/training/datasets`);
+        const data = await resp.json();
+        const container = document.getElementById('datasetList');
+
+        if (!data.datasets || data.datasets.length === 0) {
+            container.innerHTML = '<div class="task-empty">暂无已准备数据集</div>';
+            return;
+        }
+
+        container.innerHTML = data.datasets.map(d => `
+            <div class="stored-item">
+                <div class="stored-item-info">
+                    <span class="stored-item-year">${d.name}</span>
+                    <span class="stored-item-stats">${d.num_patches} patches · ${d.file_size_mb}MB · ${d.year} · ${(d.sources || []).join(', ')}</span>
+                    ${d.label_stats ? `<span class="stored-item-stats">水稻: ${(d.label_stats.rice_pct || 0)}% · 不确定: ${(d.label_stats.uncertain_pct || 0)}%</span>` : ''}
+                </div>
+                <div class="stored-item-actions">
+                    <button class="stored-item-btn delete" title="删除" onclick="deleteDataset('${d.name}')">🗑️</button>
+                </div>
+            </div>
+        `).join('');
+    } catch (e) { console.warn('Load datasets error:', e); }
+}
+
+async function deleteDataset(name) {
+    if (!confirm(`确认删除数据集 "${name}"？`)) return;
+    try {
+        await fetch(`${API_BASE}/api/training/datasets/${encodeURIComponent(name)}`, { method: 'DELETE' });
+        loadDatasetList();
+        setStatus('success', `已删除 ${name}`);
+    } catch (e) {
+        alert(`删除失败: ${e.message}`);
+    }
+}
+
+// ==================== 工具函数 ====================
+function expandSection(name) {
+    const section = document.querySelector(`.panel-section[data-section="${name}"]`);
+    if (section) section.classList.remove('collapsed');
+}
+
+function setStatus(status, text) {
+    const el = document.getElementById('statusIndicator');
+    el.className = `status-badge status-${status}`;
+    el.textContent = '● ' + text;
+}
+
+async function checkBackendHealth() {
+    try {
+        const res = await fetch(`${API_BASE}/api/health`);
+        if (res.ok) setStatus('ready', '就绪');
+    } catch (e) { setStatus('error', '未连接'); }
+}
+
+// ==================== 启动 ====================
+document.addEventListener('DOMContentLoaded', function() {
+    initMap();
+    initPanelToggles();
+    initSectionToggles();
+    initDrawTools();
+    initBasemapSwitch();
+
+    document.getElementById('previewLabelsBtn').addEventListener('click', previewLabels);
+    document.getElementById('prepareDataBtn').addEventListener('click', prepareTrainingData);
+
+    checkBackendHealth();
+    loadDatasetList();
+    console.log('Training mode initialized, API:', API_BASE);
+});

@@ -1,0 +1,29 @@
+{
+  "2024_CAS": {
+    "year": 2024,
+    "sources": [
+      "SENTINEL_2"
+    ],
+    "training_image": "EMBEDDING_V1",
+    "date_start": "2024-05-24",
+    "date_end": "2024-06-10",
+    "bounds": {
+      "west": -122.19416300000003,
+      "south": 39.48612599999997,
+      "east": -122.064412,
+      "north": 39.58302103716207
+    },
+    "num_patches": 1,
+    "label_stats": {
+      "non_rice": 75510.956862745,
+      "rice": 72127.66666666663,
+      "uncertain": 25444.886274509758,
+      "total": 173083.5098039214,
+      "rice_pct": 41.67,
+      "uncertain_pct": 14.7,
+      "non_rice_pct": 43.63
+    },
+    "file_size_mb": 6.4,
+    "created_at": "2026-07-16 15:39:23"
+  }
+}

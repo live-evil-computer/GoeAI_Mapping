@@ -663,6 +663,102 @@ async def api_rename_prediction(pred_id: str, request: RenameRequest):
     return {"status": "success", "message": "已重命名"}
 
 
+# ==================== 训练数据 API (v2.3) ====================
+
+class TrainingLabelPreviewRequest(BaseModel):
+    geojson: GeoJSONGeometry = Field(..., description="训练ROI的GeoJSON几何对象")
+    year: int = Field(2024, description="数据年份", ge=2018, le=2025)
+    date_start: str = Field(..., description="移栽期起始 'YYYY-MM-DD'")
+    date_end: str = Field(..., description="移栽期结束 'YYYY-MM-DD'")
+    sources: List[str] = Field(..., description="卫星源列表 ['SENTINEL_2','LANDSAT_8','LANDSAT_9','HLSS30']")
+
+
+class TrainingPrepareRequest(BaseModel):
+    geojson: GeoJSONGeometry = Field(..., description="训练ROI的GeoJSON几何对象")
+    year: int = Field(2024, description="数据年份", ge=2018, le=2025)
+    date_start: str = Field(..., description="移栽期起始 'YYYY-MM-DD'")
+    date_end: str = Field(..., description="移栽期结束 'YYYY-MM-DD'")
+    sources: List[str] = Field(..., description="卫星源列表 ['SENTINEL_2','LANDSAT_8','LANDSAT_9','HLSS30']")
+    training_image: Optional[str] = Field('EMBEDDING_V1', description="训练影像源 (默认EMBEDDING_V1)")
+    dataset_name: Optional[str] = Field(None, description="训练集命名 (不填则自动生成)")
+
+
+@app.post("/api/training/preview-labels")
+async def api_training_preview_labels(request: TrainingLabelPreviewRequest):
+    """
+    创建异步伪标签预览任务
+    返回 task_id，前端轮询 /api/tasks/{task_id} 获取结果
+    """
+    geojson_dict = {
+        "type": request.geojson.type,
+        "coordinates": request.geojson.coordinates
+    }
+
+    task_id = task_manager.create_task(
+        task_type='training_label_preview',
+        description=f'伪标签预览 {request.year}',
+        roi_geojson=geojson_dict,
+        year=request.year
+    )
+    task_manager.submit_label_preview(
+        task_id, geojson_dict, request.year,
+        request.date_start, request.date_end, request.sources
+    )
+    return {"task_id": task_id, "status": "pending"}
+
+
+@app.post("/api/training/prepare-data")
+async def api_training_prepare_data(request: TrainingPrepareRequest):
+    """
+    创建异步训练数据准备任务
+    流程: 光学影像合成 → TriMask-RVW → Embedding下载 → 256×256切分 → 存储
+    """
+    geojson_dict = {
+        "type": request.geojson.type,
+        "coordinates": request.geojson.coordinates
+    }
+
+    task_id = task_manager.create_task(
+        task_type='training_data_gen',
+        description=f'训练数据准备 {request.year}',
+        roi_geojson=geojson_dict,
+        year=request.year
+    )
+    task_manager.submit_training_data_gen(
+        task_id, geojson_dict, request.year,
+        request.date_start, request.date_end,
+        request.sources, request.dataset_name,
+        training_image_source=request.training_image or 'EMBEDDING_V1',
+    )
+    return {"task_id": task_id, "status": "pending"}
+
+
+@app.get("/api/training/datasets")
+async def api_training_list_datasets():
+    """列出所有已准备的训练数据集"""
+    try:
+        from training.data_prep import list_datasets
+        datasets = list_datasets()
+        return {"status": "success", "datasets": datasets}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/training/datasets/{dataset_name}")
+async def api_training_delete_dataset(dataset_name: str):
+    """删除训练数据集"""
+    try:
+        from training.data_prep import delete_dataset
+        deleted = delete_dataset(dataset_name)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="数据集不存在")
+        return {"status": "success", "message": f"已删除 {dataset_name}"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 # ==================== 静态文件服务 (前端) ====================
 frontend_path = os.path.join(os.path.dirname(__file__), '..', 'frontend')
 if os.path.exists(frontend_path):
@@ -681,6 +777,15 @@ if os.path.exists(frontend_path):
         """提供前端首页"""
         with open(os.path.join(frontend_path, 'index.html'), 'r', encoding='utf-8') as f:
             return f.read()
+
+    @app.get("/training", response_class=HTMLResponse)
+    async def serve_training():
+        """提供训练模式页面"""
+        training_html = os.path.join(frontend_path, 'training.html')
+        if os.path.exists(training_html):
+            with open(training_html, 'r', encoding='utf-8') as f:
+                return f.read()
+        return "<h1>训练页面尚未创建</h1>"
 
 
 if __name__ == '__main__':
