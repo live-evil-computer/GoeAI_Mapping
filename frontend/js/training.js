@@ -423,7 +423,7 @@ async function loadDatasetList() {
             <div class="stored-item">
                 <div class="stored-item-info">
                     <span class="stored-item-year">${d.name}</span>
-                    <span class="stored-item-stats">${d.num_patches} patches · ${d.file_size_mb}MB · ${d.year} · ${(d.sources || []).join(', ')}</span>
+                    <span class="stored-item-stats">${d.num_patches} patches</span>
                     ${d.label_stats ? `<span class="stored-item-stats">水稻: ${(d.label_stats.rice_pct || 0)}% · 不确定: ${(d.label_stats.uncertain_pct || 0)}%</span>` : ''}
                 </div>
                 <div class="stored-item-actions">
@@ -457,12 +457,177 @@ function setStatus(status, text) {
     el.textContent = '● ' + text;
 }
 
+// ==================== 训练模型 ====================
+let trainingTaskId = null;
+
 async function checkBackendHealth() {
     try {
         const res = await fetch(`${API_BASE}/api/health`);
         if (res.ok) setStatus('ready', '就绪');
     } catch (e) { setStatus('error', '未连接'); }
 }
+
+async function loadTrainingDatasets() {
+    const sel = document.getElementById('trainDatasetSelect');
+    try {
+        const resp = await fetch(`${API_BASE}/api/training/datasets`);
+        const data = await resp.json();
+        sel.innerHTML = '<option value="">-- 选择数据集 --</option>';
+        if (data.datasets && data.datasets.length > 0) {
+            data.datasets.forEach(d => {
+                const opt = document.createElement('option');
+                opt.value = d.name;
+                opt.textContent = `${d.name} (${d.num_patches} patches)`;
+                sel.appendChild(opt);
+            });
+            document.getElementById('startTrainingBtn').disabled = false;
+        } else {
+            sel.innerHTML = '<option value="">-- 暂无已准备数据集 --</option>';
+            document.getElementById('startTrainingBtn').disabled = true;
+        }
+    } catch (e) {
+        console.warn('Load training datasets error:', e);
+        sel.innerHTML = '<option value="">-- 加载失败 --</option>';
+    }
+}
+
+async function loadBaseWeights() {
+    const sel = document.getElementById('baseWeightSelect');
+    try {
+        const resp = await fetch(`${API_BASE}/api/training/models`);
+        const data = await resp.json();
+        sel.innerHTML = '<option value="">-- 选择权重 --</option>';
+        if (data.models && data.models.length > 0) {
+            data.models.forEach(m => {
+                const opt = document.createElement('option');
+                opt.value = m.path;
+                opt.textContent = `${m.name} (${m.size_mb}MB, ${m.arch})`;
+                sel.appendChild(opt);
+            });
+        } else {
+            sel.innerHTML = '<option value="">-- 暂无可用权重 --</option>';
+        }
+    } catch (e) {
+        console.warn('Load base weights error:', e);
+        sel.innerHTML = '<option value="">-- 加载失败 --</option>';
+    }
+}
+
+function onTrainModeChange() {
+    const mode = document.getElementById('trainModeSelect').value;
+    document.getElementById('baseWeightGroup').style.display = mode === 'finetune' ? 'block' : 'none';
+}
+
+async function startTraining() {
+    const datasetName = document.getElementById('trainDatasetSelect').value;
+    if (!datasetName) { alert('请选择训练数据集'); return; }
+
+    const mode = document.getElementById('trainModeSelect').value;
+    const baseWeight = document.getElementById('baseWeightSelect').value;
+
+    if (mode === 'finetune' && !baseWeight) { alert('请选择微调用的基础权重'); return; }
+
+    document.getElementById('startTrainingBtn').disabled = true;
+    document.getElementById('trainingProgress').style.display = 'block';
+    document.getElementById('trainingProgressFill').style.width = '0%';
+    document.getElementById('trainingProgressText').textContent = '提交训练任务...';
+
+    const payload = {
+        dataset_name: datasetName,
+        arch: document.getElementById('trainArchSelect').value,
+        mode: mode,
+        base_weight: baseWeight || null,
+        rounds: parseInt(document.getElementById('trainRounds').value) || 1,
+        epochs: parseInt(document.getElementById('trainEpochs').value) || 7,
+        batch_size: parseInt(document.getElementById('trainBatchSize').value) || 15,
+        lr: parseFloat(document.getElementById('trainLr').value) || 0.0001,
+    };
+
+    try {
+        const resp = await fetch(`${API_BASE}/api/training/start`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        if (!resp.ok) throw new Error((await resp.json()).detail || `HTTP ${resp.status}`);
+
+        const { task_id } = await resp.json();
+        trainingTaskId = task_id;
+        activeTasks.add(task_id);
+        startPolling();
+        setStatus('working', '训练进行中...');
+    } catch (e) {
+        console.error('Start training error:', e);
+        setStatus('error', `训练启动失败: ${e.message}`);
+        document.getElementById('startTrainingBtn').disabled = false;
+        document.getElementById('trainingProgress').style.display = 'none';
+        alert(`训练启动失败: ${e.message}`);
+    }
+}
+
+// ==================== 任务回调增强 ====================
+const origOnTaskCompleted = onTaskCompleted;
+onTaskCompleted = function(task) {
+    if (task.task_type === 'training' && task.result) {
+        const r = task.result;
+        document.getElementById('trainingProgressFill').style.width = '100%';
+        document.getElementById('trainingProgressText').textContent = '✅ 训练完成';
+        document.getElementById('trainingProgressText').style.color = '#2e7d32';
+
+        const m = r.final_metrics || {};
+        document.getElementById('trainingMetrics').innerHTML = `
+            <div class="training-metrics-grid">
+                <div class="metric-item"><span class="metric-label">Precision</span><span class="metric-value">${(m.precision || 0).toFixed(4)}</span></div>
+                <div class="metric-item"><span class="metric-label">Recall</span><span class="metric-value">${(m.recall || 0).toFixed(4)}</span></div>
+                <div class="metric-item"><span class="metric-label">F1-Score</span><span class="metric-value">${(m.f1 || 0).toFixed(4)}</span></div>
+                <div class="metric-item"><span class="metric-label">Best Model</span><span class="metric-value" style="font-size:10px;">${r.best_model_path ? r.best_model_path.split(/[/\\]/).pop() : '-'}</span></div>
+                <div class="metric-item"><span class="metric-label">Rounds</span><span class="metric-value">${r.rounds || '-'}</span></div>
+                <div class="metric-item"><span class="metric-label">Epochs/Round</span><span class="metric-value">${r.epochs_per_round || '-'}</span></div>
+            </div>`;
+
+        setStatus('success', `训练完成: F1=${(m.f1 || 0).toFixed(4)}`);
+        document.getElementById('startTrainingBtn').disabled = false;
+        document.getElementById('actionHint').textContent = `训练完成: ${r.best_model_path || ''}`;
+        document.getElementById('actionHint').style.color = '#2e7d32';
+    }
+    origOnTaskCompleted(task);
+};
+
+const origOnTaskFailed = onTaskFailed;
+onTaskFailed = function(task) {
+    if (task.task_type === 'training') {
+        document.getElementById('trainingProgressFill').style.width = '0%';
+        document.getElementById('trainingProgressFill').style.background = '#c62828';
+        document.getElementById('trainingProgressText').textContent = `❌ 失败: ${task.error || ''}`;
+        document.getElementById('trainingProgressText').style.color = '#c62828';
+        document.getElementById('startTrainingBtn').disabled = false;
+    }
+    origOnTaskFailed(task);
+};
+
+// 增强 pollTasks: 训练进度更新
+const origRenderTaskList = renderTaskList;
+renderTaskList = function(tasks) {
+    origRenderTaskList(tasks);
+
+    if (trainingTaskId) {
+        const t = tasks.find(x => x.task_id === trainingTaskId);
+        if (t && t.status === 'running') {
+            const pct = Math.round((t.progress || 0) * 100);
+            document.getElementById('trainingProgressFill').style.width = `${pct}%`;
+            document.getElementById('trainingProgressText').textContent = t.progress_message || '训练中...';
+            document.getElementById('trainingProgressText').style.color = '#ff9800';
+            // 从任务列表提取训练指标展示
+            if (t.progress_message && t.progress_message.includes('F1=')) {
+                const f1Match = t.progress_message.match(/F1=([\d.]+)/);
+                if (f1Match) {
+                    document.getElementById('trainingMetrics').innerHTML = `
+                        <div style="font-size:11px;color:#4fc3f7;">当前 F1: ${f1Match[1]}</div>`;
+                }
+            }
+        }
+    }
+};
 
 // ==================== 启动 ====================
 document.addEventListener('DOMContentLoaded', function() {
@@ -475,7 +640,14 @@ document.addEventListener('DOMContentLoaded', function() {
     document.getElementById('previewLabelsBtn').addEventListener('click', previewLabels);
     document.getElementById('prepareDataBtn').addEventListener('click', prepareTrainingData);
 
+    // 训练相关
+    document.getElementById('trainModeSelect').addEventListener('change', onTrainModeChange);
+    document.getElementById('startTrainingBtn').addEventListener('click', startTraining);
+
     checkBackendHealth();
     loadDatasetList();
+    loadTrainingDatasets();
+    loadBaseWeights();
+
     console.log('Training mode initialized, API:', API_BASE);
 });

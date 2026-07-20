@@ -1,5 +1,75 @@
 # 更新日志
 
+## V2.3 — AP-UDL 多轮自训练引擎
+
+### 新增功能
+
+**模型训练引擎**
+- 新增 `backend/training/trainer.py`：完整 UNet 训练器 + AP-UDL 多轮自训练主流程
+  - UNet 架构 (Encoder: 64→128→256→512→1024, Decoder: 512→256→128→64) 与预测模型对齐
+  - 支持 GPU (CUDA) / CPU 自动切换
+  - BCEWithLogitsLoss + 正样本加权 (1.0:0.3) + 忽略不确定类 (class=2)
+  - 每轮训练后自动保存最佳模型（基于验证集 F1）
+- 新增 `backend/training/dataset.py`：训练数据集加载模块
+  - 扫描 patch 目录自动匹配 image/label 对
+  - train/val/test 智能划分，处理 n≤1 的边缘情况
+- 新增 `backend/training/label_refiner.py`：置信度驱动的伪标签更新
+  - 水稻 (class=1) 低置信 → 不确定 (class=2)
+  - 不确定 (class=2) 高置信 → 水稻/非水稻
+  - 非水稻 (class=0) 高置信 → 不确定 (class=2)
+  - 基于百分位阈值 (P7/P93) 动态调整
+
+**两种训练模式**
+- **从头训练 (scratch)**：使用随机初始化权重，从零开始训练
+- **微调 (finetune)**：加载预训练权重（如 `unet64_V1_round7.pth`），继续训练适应新数据
+
+**训练 API**
+- `GET /api/training/models` — 列出可用预训练权重
+- `POST /api/training/start` — 启动异步训练任务（支持 rounds/epochs/batch_size/lr 等参数）
+- `POST /api/training/cancel/{task_id}` — 取消运行中的训练任务
+
+**前端训练控制面板**
+- 训练数据选择、模型架构、训练模式、基础权重选择
+- 超参数配置（轮数/epochs/batch_size/学习率）
+- 异步进度显示（当前轮次、loss、F1 指标）
+- 训练完成后自动显示结果摘要
+
+### 增强优化
+- **按任务类型独立超时**：伪标签预览 600s / 训练数据准备 3600s / 模型训练 7200s，避免大任务被全局 300s 超时误杀
+- **Patch 级超时保护**：单个 patch 下载设置 250s 超时，超时自动跳过继续下载下一个，不影响整体任务
+- **数据集自动同步**：`list_datasets()` 自动扫描 `training_data/` 目录，新增/删除数据集自动注册/注销，无需手动维护
+- **状态栏精简**：已准备数据集仅显示 `N patches`，去掉文件大小等无用信息
+
+### Bug 修复
+- 修复 numpy float64/int64 类型导致 `/api/tasks` 端点 500 错误（JSON 序列化失败）
+- 修复 `split_patches` 在数据集仅 1 个 patch 时的分割报错
+- 修复训练进度回调中标签统计的 JSON 序列化兼容性
+
+### 修改文件
+
+| 文件 | 改动 |
+|------|------|
+| `backend/training/trainer.py` | 新增 — UNet 训练器 + AP-UDL 多轮自训练 |
+| `backend/training/dataset.py` | 新增 — 训练数据集加载与划分 |
+| `backend/training/label_refiner.py` | 新增 — 伪标签置信度更新 |
+| `backend/main.py` | 新增训练 API 端点 + 任务级超时配置 |
+| `backend/services/task_manager.py` | 新增 `training` 任务类型 + 独立超时支持 |
+| `backend/training/data_prep.py` | 数据集自动同步 + 状态统计修正 |
+| `frontend/training.html` | 新增训练控制面板 UI + 数据集列表精简 |
+| `frontend/js/training.js` | 新增训练交互逻辑 |
+| `TECH_ARCHITECTURE.md` | 新增 — 完整技术架构文档 |
+| `CHANGELOG.md` | V2.3 更新日志 |
+
+### 使用方式
+
+1. 准备训练数据（V2.2 数据管线）
+2. 进入训练模式页面 `http://127.0.0.1:8000/training`
+3. 选择数据集 → 配置超参数 → 点击"开始训练"
+4. 实时查看进度和指标，训练完成后模型保存至 `backend/weights/`
+5. 微调模式：选择 `unet64_V*_round7.pth` 作为基础权重
+
+---
+
 ## V2.2 — 训练模式（数据准备阶段）
 
 ### 新增功能

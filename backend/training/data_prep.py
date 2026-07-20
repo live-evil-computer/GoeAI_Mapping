@@ -26,6 +26,7 @@ import numpy as np
 import rasterio
 from rasterio.transform import from_origin
 from typing import Dict, List, Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 
 import ee
 
@@ -68,16 +69,49 @@ def _save_datasets_json(data: Dict):
 
 
 def list_datasets() -> List[Dict]:
-    """列出所有已准备的训练数据集"""
+    """列出所有已准备的训练数据集（自动扫描磁盘目录双向同步）"""
     all_data = _load_datasets_json()
+    changed = False
+
+    # 1. 清理已删除的 dataset（注册表有记录但磁盘目录已不存在）
+    for name in list(all_data.keys()):
+        img_dir = os.path.join(TRAINING_DATA_DIR, f'{name}_image_patches')
+        if not os.path.exists(img_dir):
+            del all_data[name]
+            changed = True
+            logger.info(f"Removed stale dataset from registry: {name} (directory not found)")
+
+    # 2. 扫描磁盘上的 *_image_patches 目录，自动注册未记录的 dataset
+    if os.path.exists(TRAINING_DATA_DIR):
+        for entry in os.listdir(TRAINING_DATA_DIR):
+            if entry.endswith('_image_patches'):
+                name = entry.replace('_image_patches', '')
+                if name not in all_data:
+                    img_dir = os.path.join(TRAINING_DATA_DIR, entry)
+                    tif_files = [f for f in os.listdir(img_dir)
+                                 if f.endswith('.tif') or f.endswith('.npy')]
+                    all_data[name] = {
+                        'year': 0,
+                        'sources': [],
+                        'training_image': 'EMBEDDING_V1',
+                        'date_start': '',
+                        'date_end': '',
+                        'num_patches': len(tif_files),
+                        'file_size_mb': 0,
+                        'created_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+                    }
+                    changed = True
+                    logger.info(f"Auto-registered dataset from disk: {name} ({len(tif_files)} patches)")
+    if changed:
+        _save_datasets_json(all_data)
+
     datasets = []
     for name, meta in all_data.items():
-        # 统计实际 patch 数量
         img_dir = os.path.join(TRAINING_DATA_DIR, f'{name}_image_patches')
         image_count = 0
         if os.path.exists(img_dir):
             image_count = len([f for f in os.listdir(img_dir)
-                              if f.startswith('image_') and f.endswith('.tif')])
+                              if f.startswith('image_') and (f.endswith('.tif') or f.endswith('.npy'))])
         datasets.append({'name': name, 'num_patches': image_count, **meta})
     return sorted(datasets, key=lambda d: d.get('created_at', ''), reverse=True)
 
@@ -246,12 +280,23 @@ def prepare_training_data(
         }
 
         try:
-            pixel_data = ee.data.computePixels({
-                'expression': training_image,
-                'fileFormat': 'NPY',
-                'grid': grid,
-                'bandIds': band_names,
-            })
+            # 每个 patch 下载不超过 250s（用线程超时控制）
+            def _do_compute():
+                return ee.data.computePixels({
+                    'expression': training_image,
+                    'fileFormat': 'NPY',
+                    'grid': grid,
+                    'bandIds': band_names,
+                })
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(_do_compute)
+                try:
+                    pixel_data = future.result(timeout=250)
+                except TimeoutError:
+                    logger.error(f"Patch [{i}] ({patch_west:.4f},{patch_north:.4f}) "
+                                 f"download timed out (>250s)")
+                    dl_fail += 1
+                    continue
             arr = np.load(io.BytesIO(pixel_data))
 
             if arr.dtype.names is not None:

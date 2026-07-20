@@ -27,6 +27,12 @@
         .label-preview-box img { width: 100%; display: block; }
         .stat-row { display: flex; justify-content: space-between; padding: 2px 0; font-size: 11px; }
         .stat-val { font-weight: 600; }
+        .form-group.row { display: flex; gap: 8px; }
+        .form-group.row .half { flex: 1; min-width: 0; }
+        .training-metrics-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-top: 6px; }
+        .training-metrics-grid .metric-item { display: flex; justify-content: space-between; padding: 2px 6px; background: #1e1e1e; border-radius: 4px; font-size: 11px; }
+        .training-metrics-grid .metric-label { color: #888; }
+        .training-metrics-grid .metric-value { color: #4fc3f7; font-weight: 600; }
     </style>
 </head>
 <body>
@@ -135,6 +141,66 @@
                     <span>📦</span> 下载训练数据
                 </button>
                 <p id="actionHint" class="hint-text">请先绘制训练 ROI 区域</p>
+            </div>
+        </div>
+
+        <!-- 模型训练 -->
+        <div class="panel-section" data-section="training">
+            <div class="section-header">
+                <span class="section-icon">🧠</span>
+                <span class="section-title">模型训练</span>
+                <span class="section-toggle">▼</span>
+            </div>
+            <div class="section-body">
+                <div class="form-group">
+                    <label>训练数据集</label>
+                    <select id="trainDatasetSelect" class="form-select">
+                        <option value="">-- 请先准备数据集 --</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>模型架构</label>
+                    <select id="trainArchSelect" class="form-select">
+                        <option value="unet">UNet (64→2)</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>训练模式</label>
+                    <select id="trainModeSelect" class="form-select">
+                        <option value="scratch">从头训练 (From Scratch)</option>
+                        <option value="finetune">微调 (Fine-Tune)</option>
+                    </select>
+                </div>
+                <div class="form-group" id="baseWeightGroup" style="display:none;">
+                    <label>基础权重</label>
+                    <select id="baseWeightSelect" class="form-select">
+                        <option value="">-- 加载中 --</option>
+                    </select>
+                </div>
+                <div class="form-group row">
+                    <div class="half"><label>轮数 (Rounds)</label>
+                        <input type="number" id="trainRounds" class="form-select" value="1" min="1" max="10" />
+                    </div>
+                    <div class="half"><label>每轮 Epoch</label>
+                        <input type="number" id="trainEpochs" class="form-select" value="7" min="1" max="100" />
+                    </div>
+                </div>
+                <div class="form-group row">
+                    <div class="half"><label>Batch Size</label>
+                        <input type="number" id="trainBatchSize" class="form-select" value="15" min="1" max="64" />
+                    </div>
+                    <div class="half"><label>学习率 (LR)</label>
+                        <input type="text" id="trainLr" class="form-select" value="0.0001" />
+                    </div>
+                </div>
+                <button id="startTrainingBtn" class="btn-primary" disabled>
+                    <span>🚀</span> 开始训练
+                </button>
+                <div id="trainingProgress" style="display:none;margin-top:8px;">
+                    <div class="task-progress-bar"><div class="task-progress-fill" id="trainingProgressFill" style="width:0%"></div></div>
+                    <div id="trainingProgressText" class="task-progress-text" style="color:#ff9800;">准备中...</div>
+                    <div id="trainingMetrics" style="margin-top:6px;font-size:11px;color:#aaa;"></div>
+                </div>
             </div>
         </div>
 

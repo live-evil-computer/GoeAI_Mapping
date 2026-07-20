@@ -130,7 +130,7 @@ class PredictTaskRequest(BaseModel):
 _temp_storage: Dict[str, Dict] = {}
 
 # ==================== 任务队列管理器 ====================
-task_manager = TaskManager(max_workers=2, timeout_seconds=300)
+task_manager = TaskManager(max_workers=2, timeout_seconds=600)  # 全局默认600s，任务级超时在create_task中覆盖
 storage_service = StorageService()
 
 
@@ -698,7 +698,8 @@ async def api_training_preview_labels(request: TrainingLabelPreviewRequest):
         task_type='training_label_preview',
         description=f'伪标签预览 {request.year}',
         roi_geojson=geojson_dict,
-        year=request.year
+        year=request.year,
+        timeout_seconds=600  # 伪标签预览最多10分钟
     )
     task_manager.submit_label_preview(
         task_id, geojson_dict, request.year,
@@ -722,7 +723,8 @@ async def api_training_prepare_data(request: TrainingPrepareRequest):
         task_type='training_data_gen',
         description=f'训练数据准备 {request.year}',
         roi_geojson=geojson_dict,
-        year=request.year
+        year=request.year,
+        timeout_seconds=3600  # 训练数据准备最长1小时（含大量patch下载）
     )
     task_manager.submit_training_data_gen(
         task_id, geojson_dict, request.year,
@@ -757,6 +759,86 @@ async def api_training_delete_dataset(dataset_name: str):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==================== 训练模型 API (v2.3) ====================
+
+class TrainingStartRequest(BaseModel):
+    dataset_name: str = Field(..., description="训练数据集名称")
+    arch: str = Field('unet', description="模型架构")
+    mode: str = Field('scratch', description="训练模式: scratch|finetune")
+    base_weight: Optional[str] = Field(None, description="fine-tune 的基础权重文件路径")
+    rounds: int = Field(1, description="AP-UDL 轮数", ge=1, le=10)
+    epochs: int = Field(7, description="每轮 Epoch 数", ge=1, le=100)
+    batch_size: int = Field(15, description="Batch Size", ge=1, le=64)
+    lr: float = Field(1e-4, description="学习率", ge=1e-6, le=1e-2)
+
+
+@app.get("/api/training/models")
+async def api_training_list_models():
+    """列出可用于微调的预训练模型权重"""
+    try:
+        from model.registry import scan_architectures, resolve_weight_path
+        results = []
+        for arch_info in scan_architectures():
+            for w in arch_info.get('weights', []):
+                weight_path = resolve_weight_path(arch_info['name'], w['filename'])
+                if weight_path is None:
+                    continue
+                results.append({
+                    'name': w['filename'],
+                    'path': weight_path,
+                    'size_mb': round(w['size_mb'], 1) if w['size_mb'] else 0,
+                    'arch': arch_info['name'],
+                })
+        return {"status": "success", "models": results}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/training/start")
+async def api_training_start(request: TrainingStartRequest):
+    """启动异步训练任务"""
+    # 验证数据集存在
+    from training.data_prep import list_datasets
+    datasets = list_datasets()
+    if request.dataset_name not in [d['name'] for d in datasets]:
+        raise HTTPException(status_code=404, detail=f"数据集 {request.dataset_name} 不存在")
+
+    # 验证 fine-tune 权重
+    if request.mode == 'finetune' and request.base_weight:
+        if not os.path.exists(request.base_weight):
+            raise HTTPException(status_code=400, detail=f"基础权重文件不存在: {request.base_weight}")
+
+    task_id = task_manager.create_task(
+        task_type='training',
+        description=f"训练 {request.dataset_name} ({request.mode}, R{request.rounds})",
+        timeout_seconds=7200,  # 模型训练最长2小时
+    )
+
+    train_config = {
+        'dataset_name': request.dataset_name,
+        'arch': request.arch,
+        'mode': request.mode,
+        'base_weight': request.base_weight,
+        'rounds': request.rounds,
+        'epochs': request.epochs,
+        'batch_size': request.batch_size,
+        'lr': request.lr,
+    }
+    task_manager.submit_training(task_id, train_config)
+
+    return {"task_id": task_id, "status": "pending"}
+
+
+@app.post("/api/training/cancel/{task_id}")
+async def api_training_cancel(task_id: str):
+    """取消训练任务"""
+    from services.task_manager import task_manager
+    success = task_manager.delete_task(task_id)
+    if not success:
+        raise HTTPException(status_code=400, detail="任务不存在或无法取消")
+    return {"status": "success", "message": "任务已取消"}
 
 
 # ==================== 静态文件服务 (前端) ====================

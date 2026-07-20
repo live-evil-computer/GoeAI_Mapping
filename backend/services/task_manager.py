@@ -6,6 +6,7 @@ GEE 风格的后台任务执行：非阻塞下载/预测 + 进度反馈 + 超时
 - TaskInfo: 单个任务的状态数据
 - TaskManager: 管理任务生命周期 (创建/提交/查询/删除)，使用 ThreadPoolExecutor 后台执行
 """
+import os
 import time
 import uuid
 import logging
@@ -23,7 +24,7 @@ logger = logging.getLogger(__name__)
 class TaskInfo:
     """单个任务的状态信息"""
     task_id: str
-    task_type: str                        # 'download' | 'predict' | 'preview' | 'training_data_gen'
+    task_type: str                        # 'download' | 'predict' | 'preview' | 'training_data_gen' | 'training_label_preview' | 'training'
     description: str
     status: str = 'pending'               # 'pending' | 'running' | 'completed' | 'failed' | 'timeout'
     progress: float = 0.0                 # 0.0 - 1.0
@@ -35,6 +36,7 @@ class TaskInfo:
     completed_at: Optional[float] = None
     roi_geojson: Optional[Dict] = None
     year: Optional[int] = None
+    timeout_seconds: Optional[float] = None  # 任务级超时 (None=使用全局默认值)
 
     # 数据缓存字段 (替代旧的 _temp_storage)
     image_array: Optional[np.ndarray] = None  # download 完成时存储
@@ -51,7 +53,7 @@ class TaskManager:
     使用 ThreadPoolExecutor 后台执行阻塞任务 (GEE下载/模型推理)
     """
 
-    def __init__(self, max_workers: int = 2, timeout_seconds: int = 300):
+    def __init__(self, max_workers: int = 2, timeout_seconds: int = 600):
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='task')
         self._tasks: Dict[str, TaskInfo] = {}
         self._futures: Dict[str, Future] = {}
@@ -59,11 +61,12 @@ class TaskManager:
         self._timeout_seconds = timeout_seconds
         self._max_completed = 10  # 最多保留10个已完成任务
 
-        logger.info(f"TaskManager initialized (max_workers={max_workers}, timeout={timeout_seconds}s)")
+        logger.info(f"TaskManager initialized (max_workers={max_workers}, default_timeout={timeout_seconds}s)")
 
     def create_task(self, task_type: str, description: str,
                     roi_geojson: Optional[Dict] = None,
-                    year: Optional[int] = None) -> str:
+                    year: Optional[int] = None,
+                    timeout_seconds: Optional[float] = None) -> str:
         """创建新任务，返回 task_id"""
         task_id = uuid.uuid4().hex[:12]
         task = TaskInfo(
@@ -72,10 +75,12 @@ class TaskManager:
             description=description,
             roi_geojson=roi_geojson,
             year=year,
+            timeout_seconds=timeout_seconds,
         )
         with self._lock:
             self._tasks[task_id] = task
-        logger.info(f"Task created: {task_id} ({task_type}, {description})")
+        logger.info(f"Task created: {task_id} ({task_type}, {description})"
+                    f"{f' timeout={timeout_seconds}s' if timeout_seconds else ''}")
         return task_id
 
     def submit_download(self, task_id: str, geojson: Dict, year: int):
@@ -305,6 +310,99 @@ class TaskManager:
             self._futures[task_id] = future
             self._cleanup_completed()
 
+    def submit_training(self, task_id: str, train_config: Dict):
+        """提交模型训练任务到线程池"""
+        task = self._tasks.get(task_id)
+        if not task:
+            logger.error(f"submit_training: task {task_id} not found")
+            return
+
+        def _do_training():
+            try:
+                from training.trainer import run_apudl_pipeline
+                from training.dataset import scan_dataset_patches, split_patches
+
+                dataset_name = train_config['dataset_name']
+                training_base_dir = train_config.get(
+                    'training_base_dir',
+                    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                 'training_data')
+                )
+                weights_dir = train_config.get(
+                    'weights_dir',
+                    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                 'weights')
+                )
+
+                with self._lock:
+                    task.status = 'running'
+                    task.started_at = time.time()
+
+                def progress_cb(current, total, message=''):
+                    self.update_progress(task_id, current, total, message)
+
+                # 扫描数据
+                progress_cb(1, 100, '扫描数据集...')
+                img_paths, lbl_paths = scan_dataset_patches(
+                    dataset_name, training_base_dir
+                )
+
+                if len(img_paths) == 0:
+                    raise RuntimeError(f"数据集 {dataset_name} 没有有效的 patch 文件")
+
+                # 划分 train/val
+                splits = split_patches(
+                    img_paths, lbl_paths,
+                    val_ratio=train_config.get('val_ratio', 0.2)
+                )
+
+                train_img, train_lbl = splits['train']
+                val_img, val_lbl = splits['val']
+                test_img, test_lbl = splits['test']
+
+                progress_cb(2, 100, f'开始训练: {len(train_img)} train, {len(val_img)} val')
+
+                # 运行 AP-UDL 管道
+                result = run_apudl_pipeline(
+                    train_img_paths=train_img,
+                    train_lbl_paths=train_lbl,
+                    val_img_paths=val_img,
+                    val_lbl_paths=val_lbl,
+                    test_img_paths=test_img,
+                    test_gt_paths=test_lbl,
+                    dataset_name=dataset_name,
+                    training_base_dir=training_base_dir,
+                    weights_dir=weights_dir,
+                    arch=train_config.get('arch', 'unet'),
+                    mode=train_config.get('mode', 'scratch'),
+                    base_weight=train_config.get('base_weight'),
+                    rounds=train_config.get('rounds', 1),
+                    epochs_per_round=train_config.get('epochs', 7),
+                    batch_size=train_config.get('batch_size', 15),
+                    lr=train_config.get('lr', 1e-4),
+                    progress_callback=progress_cb,
+                )
+
+                with self._lock:
+                    task.result = result
+                    task.status = 'completed'
+                    task.progress = 1.0
+                    task.progress_message = f'训练完成: F1={result["final_metrics"]["f1"]:.4f}'
+                    task.completed_at = time.time()
+                logger.info(f"Training task {task_id} completed: {result['final_metrics']}")
+
+            except Exception as e:
+                logger.error(f"Training task {task_id} failed: {e}", exc_info=True)
+                with self._lock:
+                    task.status = 'failed'
+                    task.error = str(e)
+                    task.completed_at = time.time()
+
+        future = self._executor.submit(_do_training)
+        with self._lock:
+            self._futures[task_id] = future
+            self._cleanup_completed()
+
     def submit_label_preview(self, task_id: str, geojson: Dict, year: int,
                               date_start: str, date_end: str, sources: list):
         """提交伪标签预览任务到线程池"""
@@ -388,14 +486,18 @@ class TaskManager:
             return True
 
     def _check_timeout(self, task: TaskInfo):
-        """检测任务是否超时 (调用方需持有锁)"""
+        """检测任务是否超时 (调用方需持有锁)
+        
+        超时优先级: 任务级 timeout_seconds > 全局 _timeout_seconds
+        """
         if task.status == 'running' and task.started_at:
             elapsed = time.time() - task.started_at
-            if elapsed > self._timeout_seconds:
+            limit = task.timeout_seconds if task.timeout_seconds is not None else self._timeout_seconds
+            if elapsed > limit:
                 task.status = 'timeout'
-                task.error = f'任务超时 ({elapsed:.0f}s > {self._timeout_seconds}s)'
+                task.error = f'任务超时 ({elapsed:.0f}s > {limit:.0f}s)'
                 task.completed_at = time.time()
-                logger.warning(f"Task {task.task_id} timed out ({elapsed:.0f}s)")
+                logger.warning(f"Task {task.task_id} timed out ({elapsed:.0f}s > {limit:.0f}s)")
                 # 尝试取消 future (可能无效如果已在运行)
                 future = self._futures.get(task.task_id)
                 if future:
