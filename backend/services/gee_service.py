@@ -6,13 +6,30 @@ Google Earth Engine 服务模块
 import os
 import io
 import math
+import time
 import logging
 import numpy as np
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Callable, TypeVar
 
-import ee
+T = TypeVar('T')
 
-from model.config import InferenceConfig
+# 懒加载 ee (避免模块导入时连接 GEE 服务器，影响启动速度)
+# InferenceConfig 也懒加载 (避免模块导入时触发 torch)
+class _LazyEE:
+    _ee = None
+    def __getattr__(self, name):
+        if _LazyEE._ee is None:
+            import ee as _ee_mod
+            _LazyEE._ee = _ee_mod
+        return getattr(_LazyEE._ee, name)
+ee = _LazyEE()
+
+class _LazyIC:
+    def __getattr__(self, name):
+        from model.config import InferenceConfig as _ic
+        return getattr(_ic, name)
+InferenceConfig = _LazyIC()
+
 from services.cache_service import PatchGrid, PatchCache, PatchInfo
 
 logger = logging.getLogger(__name__)
@@ -21,42 +38,161 @@ logger = logging.getLogger(__name__)
 _gee_initialized = False
 
 
-def initialize_gee():
-    """初始化Google Earth Engine连接"""
+def _get_ee():
+    """获取真实的 ee 模块（触发实际导入），同时更新懒加载代理的缓存"""
+    if _LazyEE._ee is None:
+        import ee as _real_ee
+        _LazyEE._ee = _real_ee
+    return _LazyEE._ee
+
+
+def _log_network_env():
+    """记录当前网络环境的代理/SSL配置（方便诊断连接问题）"""
+    https_proxy = os.environ.get('HTTPS_PROXY') or os.environ.get('https_proxy')
+    http_proxy = os.environ.get('HTTP_PROXY') or os.environ.get('http_proxy')
+    ssl_verify = os.environ.get('GEE_SSL_VERIFY', 'true').lower() in ('true', '1', 'yes')
+    if https_proxy or http_proxy:
+        logger.info(f"Proxy detected: HTTPS_PROXY={https_proxy or '(none)'}, HTTP_PROXY={http_proxy or '(none)'}")
+    if not ssl_verify:
+        logger.warning("SSL verification disabled for GEE (GEE_SSL_VERIFY=false)")
+
+
+def _retry(max_retries: int = 3, base_delay: float = 2.0, backoff: float = 2.0):
+    """
+    装饰器: GEE 操作自动重试（应对网络抖动/SSL 瞬断）
+
+    Args:
+        max_retries: 最大重试次数
+        base_delay: 首次重试等待秒数
+        backoff: 每次重试延迟倍数
+    """
+    def decorator(func: Callable[..., T]) -> Callable[..., T]:
+        def wrapper(*args, **kwargs):
+            last_exc = None
+            for attempt in range(max_retries + 1):
+                try:
+                    # 每次重试前重置 GEE 连接池，避免 SSL session 复用导致同样的错误
+                    if attempt > 0:
+                        _ee = _get_ee()
+                        try:
+                            _ee.data.reset()
+                        except Exception:
+                            pass
+                    return func(*args, **kwargs)
+                except (ConnectionError, ConnectionResetError, ConnectionAbortedError,
+                        ConnectionRefusedError, TimeoutError) as e:
+                    last_exc = e
+                    if attempt < max_retries:
+                        delay = base_delay * (backoff ** attempt)
+                        logger.warning(
+                            f"GEE connection error (attempt {attempt+1}/{max_retries+1}): {e}. "
+                            f"Retrying in {delay:.1f}s..."
+                        )
+                        time.sleep(delay)
+                except Exception as e:
+                    # 检查异常消息中是否包含 SSL/EOF 等网络关键词
+                    err_str = str(e).lower()
+                    is_network_err = any(kw in err_str for kw in [
+                        'ssl', 'eof', 'timeout', 'connection', 'reset',
+                        'unexpected_eof', 'broken', 'resolve', 'econnrefused',
+                        'econnreset', 'socket', 'http error 502', 'http error 503',
+                    ])
+                    if is_network_err and attempt < max_retries:
+                        last_exc = e
+                        delay = base_delay * (backoff ** attempt)
+                        logger.warning(
+                            f"GEE network error (attempt {attempt+1}/{max_retries+1}): {e}. "
+                            f"Retrying in {delay:.1f}s..."
+                        )
+                        time.sleep(delay)
+                    else:
+                        raise
+            raise last_exc  # type: ignore
+        return wrapper
+    return decorator
+
+
+def initialize_gee(max_retries: int = 3):
+    """
+    初始化Google Earth Engine连接（自动重试）
+
+    Args:
+        max_retries: 网络故障时的初始化重试次数
+    """
     global _gee_initialized
 
     if _gee_initialized:
         return
 
+    _log_network_env()
+    _ee = _get_ee()
     service_account = os.environ.get('SERVICE_ACCOUNT_EMAIL')
     key_file = os.environ.get('SERVICE_ACCOUNT_KEY')
 
-    if service_account and key_file:
-        credentials = ee.ServiceAccountCredentials(service_account, key_file)
-        ee.Initialize(credentials)
-        logger.info(f"GEE initialized with service account: {service_account}")
-    else:
-        ee.Initialize()
-        logger.info("GEE initialized with local credentials")
+    # 如果 GEE_SSL_VERIFY=false，设置环境变量让 googleapiclient 跳过 SSL 验证
+    ssl_verify = os.environ.get('GEE_SSL_VERIFY', 'true').lower()
+    if ssl_verify in ('false', '0', 'no'):
+        os.environ['CURL_CA_BUNDLE'] = ''
+        os.environ['REQUESTS_CA_BUNDLE'] = ''
+        import ssl as _ssl
+        _ssl._create_default_https_context = _ssl._create_unverified_context
+        logger.warning("SSL verification disabled for GEE (unsafe, only for testing)")
 
-    _gee_initialized = True
+    last_exc = None
+    for attempt in range(max_retries + 1):
+        try:
+            if service_account and key_file:
+                credentials = _ee.ServiceAccountCredentials(service_account, key_file)
+                _ee.Initialize(credentials)
+                logger.info(f"GEE initialized with service account: {service_account}")
+            else:
+                _ee.Initialize()
+                logger.info("GEE initialized with local credentials")
+            _gee_initialized = True
+            return
+        except Exception as e:
+            last_exc = e
+            err_str = str(e).lower()
+            is_network_err = any(kw in err_str for kw in [
+                'ssl', 'eof', 'timeout', 'connection', 'reset',
+                'unexpected_eof', 'broken', 'resolve', 'econnrefused',
+                'econnreset', 'socket',
+            ])
+            if is_network_err and attempt < max_retries:
+                delay = 2.0 * (2.0 ** attempt)
+                logger.warning(
+                    f"GEE init network error (attempt {attempt+1}/{max_retries+1}): "
+                    f"{e}. Retrying in {delay:.1f}s..."
+                )
+                time.sleep(delay)
+            elif not is_network_err:
+                # 非网络错误直接抛出，不重试（如凭据文件不存在等配置错误）
+                raise
+            else:
+                # 重试用尽后仍抛出
+                raise
+
+    # 所有重试都用尽了
+    _gee_initialized = False
+    if last_exc:
+        raise last_exc
 
 
-def geojson_to_ee_geometry(geojson: Dict) -> ee.Geometry:
+def geojson_to_ee_geometry(geojson: Dict):
     """将GeoJSON几何对象转换为GEE Geometry"""
+    _ee = _get_ee()
     geom_type = geojson.get('type', geojson.get('geometry', {}).get('type', 'Polygon'))
     coordinates = geojson.get('coordinates', geojson.get('geometry', {}).get('coordinates'))
 
     if geom_type == 'Polygon':
-        return ee.Geometry.Polygon(coordinates)
+        return _ee.Geometry.Polygon(coordinates)
     elif geom_type == 'Rectangle':
         coords = coordinates[0]
-        return ee.Geometry.Rectangle([coords[0][0], coords[0][1],
+        return _ee.Geometry.Rectangle([coords[0][0], coords[0][1],
                                        coords[2][0], coords[2][1]])
     else:
         raise ValueError(f"Unsupported geometry type: {geom_type}")
-
-
+@_retry(max_retries=3, base_delay=2.0)
 def download_patch(patch: PatchInfo) -> np.ndarray:
     """
     从GEE下载单个256×256 patch的Satellite Embedding数据
@@ -138,6 +274,7 @@ def download_patch(patch: PatchInfo) -> np.ndarray:
     return arr
 
 
+@_retry(max_retries=3, base_delay=2.0)
 def fetch_embedding_rgb(
     geojson: Dict,
     year: int = 2024,

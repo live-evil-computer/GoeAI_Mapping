@@ -288,7 +288,6 @@ async function prepareTrainingData() {
         return;
     }
 
-    document.getElementById('tasksSection').classList.remove('collapsible-hidden');
     expandSection('tasks');
     setStatus('working', '提交数据准备任务...');
 
@@ -345,15 +344,31 @@ async function pollTasks() {
         const data = await resp.json();
         renderTaskList(data.tasks);
 
+        const activeIds = new Set(data.tasks.map(t => t.task_id));
         for (const task of data.tasks) {
             if (activeTasks.has(task.task_id)) {
                 if (task.status === 'completed') {
                     activeTasks.delete(task.task_id);
                     onTaskCompleted(task);
+                } else if (task.status === 'cancelled') {
+                    activeTasks.delete(task.task_id);
+                    onTaskCancelled(task);
                 } else if (task.status === 'failed' || task.status === 'timeout') {
                     activeTasks.delete(task.task_id);
                     onTaskFailed(task);
                 }
+            }
+        }
+        // 清理 activeTasks 中服务端已不存在的任务
+        for (const tid of activeTasks) {
+            if (!activeIds.has(tid)) {
+                if (trainingTaskId === tid) {
+                    trainingTaskId = null;
+                    document.getElementById('startTrainingBtn').disabled = false;
+                    document.getElementById('trainingProgress').style.display = 'none';
+                    document.getElementById('trainingMetrics').innerHTML = '';
+                }
+                activeTasks.delete(tid);
             }
         }
         if (activeTasks.size === 0) stopPolling();
@@ -379,6 +394,21 @@ function onTaskFailed(task) {
     alert(`任务失败: ${task.error || '未知错误'}`);
 }
 
+function onTaskCancelled(task) {
+    setStatus('ready', '就绪');
+    document.getElementById('actionHint').textContent = '任务已取消';
+    document.getElementById('actionHint').style.color = '#9e9e9e';
+    if (trainingTaskId === task.task_id) {
+        trainingTaskId = null;
+        document.getElementById('startTrainingBtn').disabled = false;
+        document.getElementById('trainingProgress').style.display = 'none';
+        document.getElementById('trainingMetrics').innerHTML = '';
+    }
+    // 取消预览/数据准备相关的按钮状态
+    document.getElementById('previewLabelsBtn').disabled = true;
+    document.getElementById('prepareDataBtn').disabled = true;
+}
+
 // ==================== 任务列表渲染 ====================
 function renderTaskList(tasks) {
     const container = document.getElementById('taskList');
@@ -387,24 +417,70 @@ function renderTaskList(tasks) {
         return;
     }
 
-    const statusIcons = { pending: '⏳', running: '🔄', completed: '✅', failed: '❌', timeout: '⏱️' };
+    const statusIcons = { pending: '⏳', running: '🔄', completed: '✅', failed: '❌', timeout: '⏱️', cancelled: '🚫' };
 
     container.innerHTML = tasks.map(task => {
         const icon = statusIcons[task.status] || '❓';
         const pct = Math.round((task.progress || 0) * 100);
+        const isActive = task.status === 'pending' || task.status === 'running';
         let bar = '';
         if (task.status === 'running') {
             bar = `<div class="task-progress-bar"><div class="task-progress-fill" style="width:${pct}%"></div></div>
                    <div class="task-progress-text">${task.progress_message || ''}</div>`;
         } else if (task.status === 'failed') {
             bar = `<div class="task-error-text">${task.error || ''}</div>`;
+        } else if (task.status === 'cancelled') {
+            bar = `<div class="task-cancelled-text">已取消</div>`;
         }
+        const actionBtn = isActive
+            ? `<button class="task-cancel-btn" onclick="cancelTask('${task.task_id}')" title="取消任务">⏹ 取消</button>`
+            : ``;
         return `<div class="task-item task-status-${task.status}">
             <div class="task-item-header">
                 <span>${icon}</span><span>${task.description}</span>
+                ${actionBtn}
             </div>${bar}
         </div>`;
     }).join('');
+}
+
+async function deleteTask(taskId) {
+    if (!confirm('确定要删除该任务吗？')) return;
+    try {
+        const resp = await fetch(`${API_BASE}/api/tasks/${taskId}`, { method: 'DELETE' });
+        if (!resp.ok) {
+            const err = await resp.json();
+            alert('删除失败: ' + (err.detail || '未知错误'));
+            return;
+        }
+        pollTasks();
+    } catch (e) {
+        alert('删除失败: ' + e.message);
+    }
+}
+
+async function cancelTask(taskId) {
+    if (!confirm('确定要取消该任务吗？')) return;
+    try {
+        const resp = await fetch(`${API_BASE}/api/tasks/${taskId}/cancel`, { method: 'POST' });
+        if (!resp.ok) {
+            const err = await resp.json();
+            alert('取消失败: ' + (err.detail || '未知错误'));
+            return;
+        }
+        // 不在此处删除 activeTasks — 让 poll 回调 onTaskCancelled 来清理 UI
+        if (trainingTaskId === taskId) {
+            trainingTaskId = null;
+            document.getElementById('startTrainingBtn').disabled = false;
+            document.getElementById('trainingProgress').style.display = 'none';
+            document.getElementById('trainingMetrics').innerHTML = '';
+            document.getElementById('actionHint').textContent = '训练已取消';
+            document.getElementById('actionHint').style.color = '#ff9800';
+        }
+        pollTasks();
+    } catch (e) {
+        alert('取消失败: ' + e.message);
+    }
 }
 
 // ==================== 数据集列表 ====================

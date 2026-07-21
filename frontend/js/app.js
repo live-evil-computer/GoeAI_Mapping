@@ -8,6 +8,62 @@ const API_BASE = (window.location.origin === 'null' || window.location.origin ==
     ? 'http://localhost:8000'
     : window.location.origin;
 
+// ==================== Toast 通知系统 ====================
+let _toastId = 0;
+
+function showToast(type, message, duration) {
+    // type: 'success' | 'error' | 'info' | 'warning'
+    if (duration === undefined) duration = type === 'error' ? 5000 : 3000;
+    
+    let container = document.getElementById('toastContainer');
+    if (!container) {
+        container = document.createElement('div');
+        container.id = 'toastContainer';
+        container.className = 'toast-container';
+        document.body.appendChild(container);
+    }
+    
+    const icons = { success: '✓', error: '✕', info: '●', warning: '⚠' };
+    const id = ++_toastId;
+    const el = document.createElement('div');
+    el.className = `toast toast-${type}`;
+    el.dataset.toastId = id;
+    el.innerHTML = `<span class="toast-icon">${icons[type] || '●'}</span><span class="toast-body">${message}</span><button class="toast-close" onclick="dismissToast(${id})">×</button>`;
+    container.appendChild(el);
+    
+    setTimeout(() => dismissToast(id), duration);
+}
+
+function dismissToast(id) {
+    const el = document.querySelector(`[data-toast-id="${id}"]`);
+    if (!el) return;
+    el.classList.add('toast-leaving');
+    setTimeout(() => el.remove(), 300);
+}
+
+// ==================== 确认对话框 ====================
+function showConfirm(title, message, dangerText) {
+    return new Promise(resolve => {
+        const overlay = document.createElement('div');
+        overlay.className = 'confirm-overlay';
+        overlay.innerHTML = `
+            <div class="confirm-dialog">
+                <div class="confirm-title">${title}</div>
+                <div class="confirm-message">${message}</div>
+                <div class="confirm-actions">
+                    <button class="confirm-btn confirm-btn-cancel" id="confirmCancel">取消</button>
+                    <button class="confirm-btn confirm-btn-danger" id="confirmOk">${dangerText || '确定'}</button>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(overlay);
+        const cleanup = () => overlay.remove();
+        overlay.querySelector('#confirmCancel').onclick = () => { cleanup(); resolve(false); };
+        overlay.querySelector('#confirmOk').onclick = () => { cleanup(); resolve(true); };
+        overlay.querySelector('.confirm-dialog').onclick = e => e.stopPropagation();
+    });
+}
+
 // ==================== 全局状态 ====================
 let map = null;
 let drawnItems = null;
@@ -252,6 +308,74 @@ function initDrawTools() {
         expandSection('actions');
         map.fitBounds(currentLayer.getBounds(), { padding: [80, 80] });
     });
+
+    // 上传 GeoJSON
+    document.getElementById('uploadGeoJSONBtn').addEventListener('click', function() {
+        document.getElementById('geoJSONInput').click();
+    });
+    document.getElementById('geoJSONInput').addEventListener('change', handleGeoJSONUpload);
+}
+
+function handleGeoJSONUpload(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = function(evt) {
+        try {
+            const data = JSON.parse(evt.target.result);
+
+            // 提取 geometry（兼容 FeatureCollection 和 Feature）
+            let geometry = null;
+            if (data.type === 'FeatureCollection' && data.features && data.features.length > 0) {
+                geometry = data.features[0].geometry;
+            } else if (data.type === 'Feature' && data.geometry) {
+                geometry = data.geometry;
+            } else if (data.type === 'Polygon' || data.type === 'MultiPolygon') {
+                geometry = data;
+            }
+
+            if (!geometry || (geometry.type !== 'Polygon' && geometry.type !== 'MultiPolygon')) {
+                showToast('error', '无效的 GeoJSON：仅支持 Polygon 或 MultiPolygon 类型');
+                return;
+            }
+
+            // 校验坐标
+            if (!geometry.coordinates || geometry.coordinates.length === 0) {
+                showToast('error', '无效的 GeoJSON：缺少坐标数据');
+                return;
+            }
+
+            // 添加到地图
+            if (currentLayer) {
+                drawnItems.clearLayers();
+            }
+            currentLayer = L.geoJSON(geometry, {
+                style: { color: '#1565c0', fillColor: '#1565c0', fillOpacity: 0.12, weight: 2 }
+            }).addTo(drawnItems);
+
+            currentROI = geometry;
+            updateROIInfo(geometry);
+
+            document.getElementById('previewBtn').disabled = false;
+            document.getElementById('fetchEmbBtn').disabled = false;
+            document.getElementById('predictBtn').disabled = true;
+            currentDownloadTaskId = null;
+            currentPredictTaskId = null;
+            document.getElementById('predictHint').textContent = 'ROI已选定，可预览或下载影像';
+            document.getElementById('predictHint').style.color = '#aaa';
+
+            expandSection('actions');
+            map.fitBounds(currentLayer.getBounds(), { padding: [80, 80] });
+            showToast('success', `已加载 GeoJSON: ${file.name}`);
+
+        } catch (err) {
+            showToast('error', `GeoJSON 解析失败: ${err.message}`);
+        }
+    };
+    reader.readAsText(file);
+    // 重置 input 以便重复上传同一文件
+    e.target.value = '';
 }
 
 function expandSection(name) {
@@ -265,6 +389,18 @@ function setActiveDrawBtn(activeBtn) {
 }
 
 function clearDrawing() {
+    // 如果有ROI或结果，先确认
+    if (currentROI || predictionHeatmapLayer || predictionBinaryLayer || embeddingLayer) {
+        showConfirm('清除研究区域', '确定要清除当前绘制的区域和所有显示结果吗？', '清除')
+            .then(confirmed => {
+                if (confirmed) _doClearDrawing();
+            });
+    } else {
+        _doClearDrawing();
+    }
+}
+
+function _doClearDrawing() {
     drawnItems.clearLayers();
     currentROI = null;
     currentLayer = null;
@@ -285,7 +421,6 @@ function clearDrawing() {
     document.getElementById('predictHint').style.color = '#aaa';
     document.getElementById('resultSection').classList.add('collapsible-hidden');
     document.getElementById('opacitySection').classList.add('collapsible-hidden');
-    document.getElementById('tasksSection').classList.add('collapsible-hidden');
     document.getElementById('overlayList').innerHTML = '<div class="layer-item-empty">暂无图层</div>';
     if (drawHandler) { drawHandler.disable(); drawHandler = null; }
 }
@@ -525,7 +660,7 @@ async function previewImagery() {
     } catch (error) {
         console.error('Submit preview error:', error);
         setStatus('error', '提交失败');
-        alert(`提交预览任务失败: ${error.message}`);
+        showToast('error', `提交预览任务失败: ${error.message}`);
     }
 }
 
@@ -546,7 +681,6 @@ async function fetchEmbedding() {
     if (predictionBinaryLayer) { map.removeLayer(predictionBinaryLayer); predictionBinaryLayer = null; }
 
     // 显示任务面板
-    document.getElementById('tasksSection').classList.remove('collapsible-hidden');
     expandSection('tasks');
     setStatus('working', '提交下载任务...');
 
@@ -576,14 +710,14 @@ async function fetchEmbedding() {
     } catch (error) {
         console.error('Submit download error:', error);
         setStatus('error', '提交失败');
-        alert(`提交下载任务失败: ${error.message}`);
+        showToast('error', `提交下载任务失败: ${error.message}`);
     }
 }
 
 // ==================== 预测 (异步任务) ====================
 async function runPrediction() {
     if (!currentDownloadTaskId) {
-        alert('请先下载影像');
+        showToast('warning', '请先下载影像');
         return;
     }
 
@@ -611,7 +745,7 @@ async function runPrediction() {
     } catch (error) {
         console.error('Submit predict error:', error);
         setStatus('error', '提交失败');
-        alert(`提交预测任务失败: ${error.message}`);
+        showToast('error', `提交预测任务失败: ${error.message}`);
     }
 }
 
@@ -638,17 +772,27 @@ async function pollTasks() {
         renderTaskList(data.tasks);
 
         let stillActive = false;
+        const activeIds = new Set(data.tasks.map(t => t.task_id));
         for (const task of data.tasks) {
             if (activeTasks.has(task.task_id)) {
                 if (task.status === 'completed') {
                     activeTasks.delete(task.task_id);
                     onTaskCompleted(task);
+                } else if (task.status === 'cancelled') {
+                    activeTasks.delete(task.task_id);
+                    onTaskCancelled(task);
                 } else if (task.status === 'failed' || task.status === 'timeout') {
                     activeTasks.delete(task.task_id);
                     onTaskFailed(task);
                 } else {
                     stillActive = true;
                 }
+            }
+        }
+        // 清理 activeTasks 中服务端已不存在的任务（如被其他方式取消）
+        for (const tid of activeTasks) {
+            if (!activeIds.has(tid)) {
+                activeTasks.delete(tid);
             }
         }
 
@@ -691,16 +835,35 @@ function onTaskCompleted(task) {
 
 function onTaskFailed(task) {
     setStatus('error', task.error || '任务失败');
-    if (task.task_type === 'preview') {
-        document.getElementById('predictHint').textContent = `预览失败: ${task.error || ''}`;
-        document.getElementById('predictHint').style.color = '#c62828';
-        alert(`预览失败: ${task.error || '未知错误'}`);
-    } else if (task.task_type === 'download') {
-        document.getElementById('predictHint').textContent = `下载失败: ${task.error || ''}`;
-        document.getElementById('predictHint').style.color = '#c62828';
-        alert(`下载失败: ${task.error || '未知错误'}`);
-    } else {
-        alert(`预测失败: ${task.error || '未知错误'}`);
+    const typeLabels = { preview: '预览', download: '下载', predict: '预测' };
+    const label = typeLabels[task.task_type] || '任务';
+    showToast('error', `${label}失败: ${task.error || '未知错误'}`);
+    const hintEl = document.getElementById('predictHint');
+    if (hintEl) {
+        hintEl.textContent = `${label}失败: ${task.error || ''}`;
+        hintEl.style.color = '#c62828';
+    }
+}
+
+function onTaskCancelled(task) {
+    setStatus('ready', '就绪');
+    const hintEl = document.getElementById('predictHint');
+    if (hintEl) {
+        hintEl.textContent = '请先绘制 ROI 区域';
+        hintEl.style.color = '#aaa';
+    }
+    // 重置按钮状态 (ROI 还在时允许用户重试)
+    const hasRoi = !!currentROI;
+    document.getElementById('previewBtn').disabled = !hasRoi;
+    document.getElementById('fetchEmbBtn').disabled = !hasRoi;
+    document.getElementById('predictBtn').disabled = true;
+    document.getElementById('saveResultBtn').disabled = true;
+    // 清除任务相关的 task_id 标记
+    if (task.task_type === 'download' && currentDownloadTaskId === task.task_id) {
+        currentDownloadTaskId = null;
+    }
+    if (task.task_type === 'predict' && currentPredictTaskId === task.task_id) {
+        currentPredictTaskId = null;
     }
 }
 
@@ -714,7 +877,7 @@ function renderTaskList(tasks) {
 
     const statusIcons = {
         pending: '⏳', running: '🔄', completed: '✅',
-        failed: '❌', timeout: '⏱️'
+        failed: '❌', timeout: '⏱️', cancelled: '🚫'
     };
     const typeIcons = { preview: '👁️', download: '📥', predict: '🔬' };
 
@@ -723,6 +886,7 @@ function renderTaskList(tasks) {
         const statusIcon = statusIcons[task.status] || '❓';
         const typeIcon = typeIcons[task.task_type] || '📋';
         const progressPct = Math.round((task.progress || 0) * 100);
+        const isActive = task.status === 'pending' || task.status === 'running';
 
         let progressHtml = '';
         if (task.status === 'running' || task.status === 'pending') {
@@ -737,19 +901,59 @@ function renderTaskList(tasks) {
         } else if (task.status === 'completed') {
             const msg = task.result?.message || '完成';
             progressHtml = `<div class="task-success-text">${msg}</div>`;
+        } else if (task.status === 'cancelled') {
+            progressHtml = `<div class="task-cancelled-text">已取消</div>`;
         }
+
+        const actionBtn = isActive
+            ? `<button class="task-cancel-btn" onclick="cancelTask('${task.task_id}')" title="取消任务">⏹ 取消</button>`
+            : '';
 
         return `
             <div class="task-item ${statusClass}" data-task-id="${task.task_id}">
                 <div class="task-item-header">
                     <span class="task-type-icon">${typeIcon}</span>
                     <span class="task-desc">${task.description}</span>
+                    ${actionBtn}
                     <span class="task-status-icon">${statusIcon}</span>
                 </div>
                 ${progressHtml}
             </div>
         `;
     }).join('');
+}
+
+async function deleteTask(taskId) {
+    if (!confirm('确定要删除该任务吗？')) return;
+    try {
+        const resp = await fetch(`${API_BASE}/api/tasks/${taskId}`, { method: 'DELETE' });
+        if (!resp.ok) {
+            const err = await resp.json();
+            showToast('error', err.detail || '删除失败');
+            return;
+        }
+        showToast('success', '任务已删除');
+        pollTasks();
+    } catch (e) {
+        showToast('error', `删除失败: ${e.message}`);
+    }
+}
+
+async function cancelTask(taskId) {
+    if (!confirm('确定要取消该任务吗？')) return;
+    try {
+        const resp = await fetch(`${API_BASE}/api/tasks/${taskId}/cancel`, { method: 'POST' });
+        if (!resp.ok) {
+            const err = await resp.json();
+            showToast('error', err.detail || '取消失败');
+            return;
+        }
+        showToast('success', '任务已取消');
+        // 不在此处删除 activeTasks — 让 poll 回调 onTaskCancelled 来清理 UI
+        pollTasks();
+    } catch (e) {
+        showToast('error', `取消失败: ${e.message}`);
+    }
 }
 
 // ==================== 显示Embedding结果 ====================
@@ -831,22 +1035,12 @@ function updateResultStats(result) {
     let html = '';
     if (result.stats) {
         const s = result.stats;
-        const threshold = parseFloat(document.getElementById('thresholdSlider').value);
-        html += `<div class="result-row"><span class="label">水稻像元</span><span class="val">${s.rice_pixels.toLocaleString()}</span></div>`;
+        const totalAreaKm2 = s.rice_ratio > 0 ? (s.rice_area_km2 / s.rice_ratio) : 0;
+        html += `<div class="result-row"><span class="label">总面积</span><span class="val">${totalAreaKm2.toFixed(2)} km²</span></div>`;
         html += `<div class="result-row"><span class="label">总像元</span><span class="val">${s.total_pixels.toLocaleString()}</span></div>`;
+        html += `<div class="result-row"><span class="label">水稻面积</span><span class="val highlight">${s.rice_area_km2.toFixed(2)} km²</span></div>`;
+        html += `<div class="result-row"><span class="label">水稻像元</span><span class="val highlight">${s.rice_pixels.toLocaleString()}</span></div>`;
         html += `<div class="result-row"><span class="label">水稻占比</span><span class="val highlight">${(s.rice_ratio * 100).toFixed(2)}%</span></div>`;
-        html += `<div class="result-row"><span class="label">水稻面积</span><span class="val highlight">${s.rice_area_km2} km²</span></div>`;
-        html += `<div class="result-row"><span class="label">阈值</span><span class="val">${threshold.toFixed(2)}</span></div>`;
-        html += `<div class="result-row"><span class="label">概率范围</span><span class="val">${((s.min_probability||0)*100).toFixed(1)}% ~ ${((s.max_probability||0)*100).toFixed(1)}%</span></div>`;
-        html += `<div class="result-row"><span class="label">平均概率</span><span class="val">${(s.mean_probability * 100).toFixed(1)}%</span></div>`;
-    }
-    if (result.shape) {
-        const sz = result.shape;
-        const sizeStr = sz.length === 3 ? `${sz[1]}×${sz[2]}` : `${sz[0]}×${sz[1]}`;
-        html += `<div class="result-row"><span class="label">影像尺寸</span><span class="val">${sizeStr}</span></div>`;
-    }
-    if (result.message) {
-        html += `<div class="result-message">${result.message}</div>`;
     }
     content.innerHTML = html;
 }
@@ -1093,7 +1287,7 @@ let activeStoredId = null;   // 当前显示的已存储结果 ID
 
 async function savePrediction() {
     if (!currentPredictTaskId) {
-        alert('请先执行预测');
+        showToast('warning', '请先执行预测');
         return;
     }
     const year = parseInt(document.getElementById('yearSelect').value);
@@ -1121,7 +1315,7 @@ async function savePrediction() {
         if (result.status === 'success') {
             const p = result.prediction;
             setStatus('success', `已存储 ${p.name}`);
-            alert(`存储成功!\n名称: ${p.name}\n阈值: ${p.threshold}\n水稻: ${p.rice_pixels}/${p.total_pixels} (${(p.rice_ratio * 100).toFixed(1)}%)\n面积: ${p.rice_area_km2} km²`);
+            showToast('success', `存储成功: ${p.name}\n水稻 ${p.rice_pixels}/${p.total_pixels} (${(p.rice_ratio * 100).toFixed(1)}%) 面积 ${p.rice_area_km2} km²`);
             loadStoredList();
             document.getElementById('storedSection').classList.remove('collapsible-hidden');
             expandSection('stored');
@@ -1131,7 +1325,7 @@ async function savePrediction() {
     } catch (error) {
         console.error('Save error:', error);
         setStatus('error', '存储失败');
-        alert(`存储失败: ${error.message}`);
+        showToast('error', `存储失败: ${error.message}`);
     }
 }
 
@@ -1231,12 +1425,13 @@ async function loadStoredPrediction(predId) {
         setStatus('success', `已加载 ${result.year} 年存储结果`);
     } catch (error) {
         console.error('Load stored error:', error);
-        alert(`加载失败: ${error.message}`);
+        showToast('error', `加载失败: ${error.message}`);
     }
 }
 
 async function deleteStoredPrediction(predId) {
-    if (!confirm('确认删除此存储结果？')) return;
+    const confirmed = await showConfirm('删除存储结果', '确定要删除此存储结果吗？此操作不可恢复。', '删除');
+    if (!confirmed) return;
 
     try {
         const response = await fetch(`${API_BASE}/api/storage/${predId}`, {
@@ -1260,7 +1455,7 @@ async function deleteStoredPrediction(predId) {
         loadStoredList();
     } catch (error) {
         console.error('Delete stored error:', error);
-        alert(`删除失败: ${error.message}`);
+        showToast('error', `删除失败: ${error.message}`);
     }
 }
 

@@ -127,7 +127,9 @@ class PredictTaskRequest(BaseModel):
 
 
 # ==================== 临时存储 (旧端点兼容) ====================
+# 限制最多保留 MAX_TEMP_ITEMS 条，防止内存泄漏
 _temp_storage: Dict[str, Dict] = {}
+_MAX_TEMP_ITEMS = 5
 
 # ==================== 任务队列管理器 ====================
 task_manager = TaskManager(max_workers=2, timeout_seconds=600)  # 全局默认600s，任务级超时在create_task中覆盖
@@ -138,20 +140,19 @@ storage_service = StorageService()
 
 @app.on_event("startup")
 async def startup_event():
-    """应用启动时初始化GEE和模型"""
+    """应用启动时：写 PID 文件，方便快速关闭；不加载模型/GEE（延迟到首次使用）"""
     logger.info("=== GeoAI Rice Mapping API Starting ===")
-    try:
-        initialize_gee()
-        logger.info("GEE initialized successfully")
-    except Exception as e:
-        logger.warning(f"GEE initialization deferred: {e}")
 
+    # 写 PID 文件，供 stop.bat 快速定位进程
+    pid = os.getpid()
+    project_root = os.path.normpath(os.path.join(os.path.dirname(__file__), '..'))
+    pid_file = os.path.join(project_root, 'server.pid')
     try:
-        # 预加载模型
-        get_model()
-        logger.info("Model pre-loaded successfully")
+        with open(pid_file, 'w') as f:
+            f.write(str(pid))
+        logger.info(f"PID file written: {pid_file} ({pid})")
     except Exception as e:
-        logger.warning(f"Model pre-loading deferred: {e}")
+        logger.warning(f"Failed to write PID file: {e}")
 
 
 @app.get("/api/health")
@@ -181,8 +182,12 @@ async def api_fetch_imagery(request: FetchImageryRequest):
         if result['status'] != 'success':
             raise HTTPException(status_code=500, detail=result.get('message', '下载失败'))
 
-        # 存储到临时存储 (生产环境应使用GCS)
+        # 存储到临时存储，超限时淘汰最旧的条目
         task_id = str(uuid.uuid4())
+        if len(_temp_storage) >= _MAX_TEMP_ITEMS:
+            oldest_key = next(iter(_temp_storage))
+            _temp_storage.pop(oldest_key)
+            logger.info(f"Temp storage full, evicted oldest: {oldest_key}")
         _temp_storage[task_id] = {
             'image_array': result['image_array'],
             'bounds': result['bounds'],
@@ -464,18 +469,45 @@ async def api_delete_task(task_id: str):
     return {"status": "success", "message": "任务已删除"}
 
 
+@app.post("/api/tasks/{task_id}/cancel")
+async def api_cancel_task(task_id: str):
+    """取消正在运行或等待中的任务"""
+    success = task_manager.cancel_task(task_id)
+    if not success:
+        task = task_manager.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        raise HTTPException(status_code=400, detail="只能取消等待中或运行中的任务")
+    return {"status": "success", "message": "任务已取消"}
+
+
 @app.post("/api/predict-from-file")
 async def api_predict_from_file(file: UploadFile = File(...)):
     """
     备选端点: 从上传的GeoTIFF文件执行预测 (无需GEE)
     适用于离线环境或自定义影像
     """
+    # 文件大小校验 (最大 50MB)
+    MAX_FILE_SIZE = 50 * 1024 * 1024
+    content_type = file.content_type or ''
+    filename = file.filename or ''
+
+    # 检查文件扩展名
+    if not filename.lower().endswith('.tif') and not filename.lower().endswith('.tiff'):
+        raise HTTPException(status_code=400, detail=f"不支持的文件类型: {filename}，请上传 GeoTIFF (.tif/.tiff) 文件")
+
+    content = await file.read()
+    if len(content) > MAX_FILE_SIZE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"文件过大 ({len(content)/1024/1024:.1f}MB)，最大允许 50MB"
+        )
+
     from model import load_model, run_inference
 
     try:
         # 保存上传文件到临时目录
         with tempfile.NamedTemporaryFile(delete=False, suffix='.tif') as tmp:
-            content = await file.read()
             tmp.write(content)
             tmp_path = tmp.name
 

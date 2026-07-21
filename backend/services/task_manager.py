@@ -37,6 +37,7 @@ class TaskInfo:
     roi_geojson: Optional[Dict] = None
     year: Optional[int] = None
     timeout_seconds: Optional[float] = None  # 任务级超时 (None=使用全局默认值)
+    cancelled: bool = False                   # 取消标记，线程 worker 检查此标记提前退出
 
     # 数据缓存字段 (替代旧的 _temp_storage)
     image_array: Optional[np.ndarray] = None  # download 完成时存储
@@ -59,7 +60,7 @@ class TaskManager:
         self._futures: Dict[str, Future] = {}
         self._lock = threading.Lock()
         self._timeout_seconds = timeout_seconds
-        self._max_completed = 10  # 最多保留10个已完成任务
+        self._completed_task_ttl = 3600  # 已完成任务保留1小时后自动清理（秒）
 
         logger.info(f"TaskManager initialized (max_workers={max_workers}, default_timeout={timeout_seconds}s)")
 
@@ -95,12 +96,14 @@ class TaskManager:
                 from services.gee_service import initialize_gee
                 from services.prediction_service import download_imagery
 
-                # 确保GEE已初始化 (幂等)
-                initialize_gee()
-
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.status = 'running'
                     task.started_at = time.time()
+
+                # 确保GEE已初始化 (幂等)
+                initialize_gee()
 
                 def progress_cb(current, total, message=''):
                     self.update_progress(task_id, current, total, message)
@@ -109,6 +112,8 @@ class TaskManager:
 
                 if result.get('status') == 'success':
                     with self._lock:
+                        if task.cancelled:
+                            return
                         task.image_array = result['image_array']
                         task.bounds = result['bounds']
                         task.shape = result['shape']
@@ -130,6 +135,8 @@ class TaskManager:
             except Exception as e:
                 logger.error(f"Download task {task_id} failed: {e}", exc_info=True)
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.status = 'failed'
                     task.error = str(e)
                     task.completed_at = time.time()
@@ -151,17 +158,21 @@ class TaskManager:
                 from services.gee_service import initialize_gee
                 from services.prediction_service import fetch_embedding_preview
 
-                initialize_gee()
-
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.status = 'running'
                     task.started_at = time.time()
                     task.progress_message = '获取 RGB 预览...'
+
+                initialize_gee()
 
                 result = fetch_embedding_preview(geojson, year)
 
                 if result.get('status') == 'success':
                     with self._lock:
+                        if task.cancelled:
+                            return
                         task.bounds = result.get('bounds')
                         task.result = {
                             'embedding_image': result.get('embedding_image'),
@@ -180,6 +191,8 @@ class TaskManager:
             except Exception as e:
                 logger.error(f"Preview task {task_id} failed: {e}", exc_info=True)
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.status = 'failed'
                     task.error = str(e)
                     task.completed_at = time.time()
@@ -221,6 +234,8 @@ class TaskManager:
                 from services.prediction_service import predict_from_array
 
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.status = 'running'
                     task.started_at = time.time()
                     task.progress_message = '推理中...'
@@ -231,6 +246,8 @@ class TaskManager:
                 valid_mask = np.any(image_array != 0, axis=0)
 
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.prob_map = result.get('prob_map')
                     task.valid_mask = valid_mask
                     task.bounds = bounds
@@ -250,6 +267,8 @@ class TaskManager:
             except Exception as e:
                 logger.error(f"Predict task {task_id} failed: {e}", exc_info=True)
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.status = 'failed'
                     task.error = str(e)
                     task.completed_at = time.time()
@@ -274,11 +293,13 @@ class TaskManager:
                 from services.gee_service import initialize_gee
                 from training.data_prep import prepare_training_data
 
-                initialize_gee()
-
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.status = 'running'
                     task.started_at = time.time()
+
+                initialize_gee()
 
                 def progress_cb(current, total, message=''):
                     self.update_progress(task_id, current, total, message)
@@ -291,6 +312,8 @@ class TaskManager:
                 )
 
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.result = result
                     task.status = 'completed'
                     task.progress = 1.0
@@ -301,6 +324,8 @@ class TaskManager:
             except Exception as e:
                 logger.error(f"Training data gen {task_id} failed: {e}", exc_info=True)
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.status = 'failed'
                     task.error = str(e)
                     task.completed_at = time.time()
@@ -335,6 +360,8 @@ class TaskManager:
                 )
 
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.status = 'running'
                     task.started_at = time.time()
 
@@ -384,6 +411,8 @@ class TaskManager:
                 )
 
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.result = result
                     task.status = 'completed'
                     task.progress = 1.0
@@ -394,6 +423,8 @@ class TaskManager:
             except Exception as e:
                 logger.error(f"Training task {task_id} failed: {e}", exc_info=True)
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.status = 'failed'
                     task.error = str(e)
                     task.completed_at = time.time()
@@ -416,11 +447,13 @@ class TaskManager:
                 from services.gee_service import initialize_gee
                 from training.data_prep import generate_label_preview
 
-                initialize_gee()
-
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.status = 'running'
                     task.started_at = time.time()
+
+                initialize_gee()
 
                 self.update_progress(task_id, 1, 3, '计算伪标签...')
                 result = generate_label_preview(
@@ -428,6 +461,8 @@ class TaskManager:
                 )
 
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.result = result
                     task.status = 'completed'
                     task.progress = 1.0
@@ -438,6 +473,8 @@ class TaskManager:
             except Exception as e:
                 logger.error(f"Label preview {task_id} failed: {e}", exc_info=True)
                 with self._lock:
+                    if task.cancelled:
+                        return
                     task.status = 'failed'
                     task.error = str(e)
                     task.completed_at = time.time()
@@ -485,6 +522,26 @@ class TaskManager:
             logger.info(f"Task {task_id} deleted")
             return True
 
+    def cancel_task(self, task_id: str) -> bool:
+        """取消正在运行或等待中的任务，保留在队列中，状态变为 cancelled"""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                return False
+            if task.status not in ('pending', 'running'):
+                return False
+            task.cancelled = True
+            task.status = 'cancelled'
+            task.progress_message = '已取消'
+            task.completed_at = time.time()
+            # 尝试取消 future (仅对尚未开始执行的 future 有效)
+            future = self._futures.get(task_id)
+            if future and not future.done():
+                future.cancel()
+            self._futures.pop(task_id, None)
+            logger.info(f"Task {task_id} cancelled (kept in queue)")
+            return True
+
     def _check_timeout(self, task: TaskInfo):
         """检测任务是否超时 (调用方需持有锁)
         
@@ -504,16 +561,18 @@ class TaskManager:
                     future.cancel()
 
     def _cleanup_completed(self):
-        """清理过多的已完成任务 (调用方需持有锁)"""
-        completed = [t for t in self._tasks.values()
-                     if t.status in ('completed', 'failed', 'timeout')]
-        if len(completed) > self._max_completed:
-            # 按完成时间排序，删除最旧的
-            completed.sort(key=lambda t: t.completed_at or 0)
-            for t in completed[:len(completed) - self._max_completed]:
-                self._tasks.pop(t.task_id, None)
-                self._futures.pop(t.task_id, None)
-                logger.info(f"Auto-cleaned old task: {t.task_id}")
+        """清理超时的已完成任务 (调用方需持有锁, 保留1小时内的任务)"""
+        now = time.time()
+        ttl = self._completed_task_ttl
+        expired = [
+            t for t in self._tasks.values()
+            if t.status in ('completed', 'failed', 'timeout', 'cancelled')
+            and t.completed_at and (now - t.completed_at) > ttl
+        ]
+        for t in expired:
+            self._tasks.pop(t.task_id, None)
+            self._futures.pop(t.task_id, None)
+            logger.info(f"Auto-cleaned expired task (>{ttl}s): {t.task_id}")
 
     def shutdown(self):
         """关闭线程池"""

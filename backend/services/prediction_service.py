@@ -1,6 +1,9 @@
 """
 预测服务模块
 协调GEE数据获取(Patch缓存)、模型推理、结果可视化、Embedding可视化
+
+注意: 本模块使用懒加载模式引入 model 包(内部依赖 torch)，确保
+FastAPI 能在 import 此文件时快速启动，torch 相关导入延迟到第一次需要使用模型时。
 """
 import io
 import base64
@@ -8,16 +11,39 @@ import logging
 import numpy as np
 from typing import Dict, Optional, Tuple
 
-from model import load_model, run_inference, InferenceConfig, scan_architectures
-
 from services.gee_service import fetch_embedding_imagery, fetch_embedding_rgb
 
 logger = logging.getLogger(__name__)
 
+# ---------- 懒加载 helper ----------
+def _lazy_model():
+    """延迟导入 model 包 (触发 torch 加载)"""
+    import model as _m
+    return _m
+
+def _get_config():
+    """延迟获取 InferenceConfig"""
+    return _lazy_model().InferenceConfig
+
+def _get_default_arch():
+    return _get_config().DEFAULT_ARCH
+
+def _get_default_weight():
+    return _get_config().DEFAULT_WEIGHT
+
 # 全局模型缓存 (支持多架构/多权重)
 _model_cache: Dict[str, object] = {}
-_current_arch = InferenceConfig.DEFAULT_ARCH
-_current_weight = InferenceConfig.DEFAULT_WEIGHT
+_current_arch: Optional[str] = None
+_current_weight: Optional[str] = None
+
+
+def _ensure_defaults():
+    """确保 _current_arch / _current_weight 被初始化 (只做一次)"""
+    global _current_arch, _current_weight
+    if _current_arch is None:
+        cfg = _get_config()
+        _current_arch = cfg.DEFAULT_ARCH
+        _current_weight = cfg.DEFAULT_WEIGHT
 
 
 def get_model(arch_name: str = None, weight_name: str = None):
@@ -32,6 +58,7 @@ def get_model(arch_name: str = None, weight_name: str = None):
         加载好权重的模型
     """
     global _current_arch, _current_weight
+    _ensure_defaults()
     if arch_name is None:
         arch_name = _current_arch
     if weight_name is None:
@@ -41,11 +68,11 @@ def get_model(arch_name: str = None, weight_name: str = None):
 
     if cache_key not in _model_cache:
         logger.info(f"Loading model: {arch_name}/{weight_name}")
-        _model_cache[cache_key] = load_model(arch_name, weight_name)
-        logger.info(f"Model loaded successfully on {InferenceConfig.DEVICE}")
+        _model_cache[cache_key] = _lazy_model().load_model(arch_name, weight_name)
+        logger.info(f"Model loaded successfully")
+        return _model_cache[cache_key]
 
     return _model_cache[cache_key]
-
 
 def select_model(arch_name: str, weight_name: str) -> Dict:
     """
@@ -78,10 +105,16 @@ def select_model(arch_name: str, weight_name: str) -> Dict:
 
 def get_current_model_info() -> Dict:
     """获取当前模型信息"""
+    _ensure_defaults()
     return {
         'arch': _current_arch,
         'weight': _current_weight,
     }
+
+
+def scan_architectures():
+    """列举所有可用架构和权重"""
+    return _lazy_model().scan_architectures()
 
 
 def _jet_rgba(prob_map: np.ndarray, alpha: float = 0.85) -> np.ndarray:
@@ -112,7 +145,7 @@ def prob_map_to_binary(prob_map: np.ndarray, threshold: float = None) -> bytes:
     """将概率图按阈值转换为二元分类 PNG (绿色水稻 / 透明)"""
     from PIL import Image
     if threshold is None:
-        threshold = InferenceConfig.PROBABILITY_THRESHOLD
+        threshold = _get_config().PROBABILITY_THRESHOLD
     h, w = prob_map.shape
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
     mask = prob_map >= threshold
@@ -266,11 +299,12 @@ def predict_from_array(image_array: np.ndarray, bounds: Dict, scale: float,
         dict: prediction_image(热力图), prob_map, bounds, stats
     """
     if threshold is None:
-        threshold = InferenceConfig.PROBABILITY_THRESHOLD
+        threshold = _get_config().PROBABILITY_THRESHOLD
 
     logger.info("Running model inference on downloaded imagery...")
     model = get_model()
-    prob_map = run_inference(model, image_array)
+    m = _lazy_model()
+    prob_map = m.run_inference(model, image_array)
 
     # 初始预测返回热力图 (展示完整概率分布)
     png_bytes = prob_map_to_heatmap(prob_map)

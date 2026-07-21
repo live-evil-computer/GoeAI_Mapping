@@ -27,7 +27,7 @@ def load_model(arch_name: str = None, weight_name: str = None, device=None):
     if weight_name is None:
         weight_name = InferenceConfig.DEFAULT_WEIGHT
     if device is None:
-        device = InferenceConfig.DEVICE
+        device = InferenceConfig.get_device()
 
     # 获取架构类
     model_class = get_architecture_class(arch_name)
@@ -78,7 +78,7 @@ def run_inference(model, image_array, patch_size=None, stride=None, device=None)
     if stride is None:
         stride = InferenceConfig.STRIDE
     if device is None:
-        device = InferenceConfig.DEVICE
+        device = InferenceConfig.get_device()
 
     c, h, w = image_array.shape
     orig_h, orig_w = h, w  # 记录原始尺寸，用于最终裁剪

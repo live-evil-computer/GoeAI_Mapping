@@ -10,7 +10,7 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.css" />
     <link rel="stylesheet" href="https://unpkg.com/leaflet.fullscreen@1.6.0/Control.FullScreen.css" />
 
-    <link rel="stylesheet" href="css/style.css?v=9" />
+    <link rel="stylesheet" href="css/style.css?v=10" />
 </head>
 <body>
     <!-- ==================== 全屏地图 ==================== -->
@@ -36,7 +36,7 @@
         </div>
 
         <div class="top-bar-right">
-            <a href="/training" class="nav-tab" style="text-decoration:none;padding:5px 10px;font-size:11px;font-weight:600;border:1px solid #444;border-radius:4px;background:#2a2a2a;color:#aaa;">训练模式</a>
+            <a href="/training" class="nav-tab">训练模式</a>
             <button id="rightPanelToggle" class="icon-btn" title="切换图层面板">
                 <span>Layers</span>
             </button>
@@ -68,6 +68,12 @@
                         <span>清除</span>
                     </button>
                 </div>
+                <div class="tool-separator"><span>或</span></div>
+                <button id="uploadGeoJSONBtn" class="tool-btn tool-btn-upload" style="width:100%;padding:7px;">
+                    <span class="tool-icon">📂</span>
+                    <span>上传 GeoJSON</span>
+                </button>
+                <input type="file" id="geoJSONInput" accept=".geojson,.json" style="display:none;">
                 <div id="roiSection" class="roi-info" style="display:none;">
                     <div class="info-grid" id="roiInfo"></div>
                 </div>
@@ -98,7 +104,8 @@
                 <div class="form-group">
                     <label>数据年份</label>
                     <select id="yearSelect" class="form-select">
-                        <option value="2024" selected>2024</option>
+                            <option value="2025" selected>2025</option>
+                            <option value="2024">2024</option>
                         <option value="2023">2023</option>
                         <option value="2022">2022</option>
                         <option value="2021">2021</option>
@@ -140,7 +147,7 @@
         </div>
 
         <!-- 任务列表 -->
-        <div class="panel-section collapsible-hidden" data-section="tasks" id="tasksSection">
+        <div class="panel-section" data-section="tasks" id="tasksSection">
             <div class="section-header">
                 <span class="section-icon">📋</span>
                 <span class="section-title">任务列表</span>

@@ -1,12 +1,1 @@
-{
-  "CA64": {
-    "year": 0,
-    "sources": [],
-    "training_image": "EMBEDDING_V1",
-    "date_start": "",
-    "date_end": "",
-    "num_patches": 21,
-    "file_size_mb": 0,
-    "created_at": "2026-07-17 11:40:14"
-  }
-}
+{}

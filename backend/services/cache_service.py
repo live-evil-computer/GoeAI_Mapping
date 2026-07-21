@@ -16,7 +16,12 @@ import numpy as np
 from typing import Dict, List, Tuple, Optional
 from dataclasses import dataclass
 
-from model.config import InferenceConfig
+# 懒加载 InferenceConfig (避免模块导入时触发 torch 加载)
+class __LazyIC:
+    def __getattr__(self, name):
+        from model.config import InferenceConfig as _ic
+        return getattr(_ic, name)
+InferenceConfig = __LazyIC()
 
 logger = logging.getLogger(__name__)
 
