@@ -19,7 +19,7 @@ numpy
 # 图像处理
 Pillow
 
-# HTTP请求 (GEE备选下载方案)
+# HTTP请求 (GEE备用下载方案)
 requests
 
 # 进度条
