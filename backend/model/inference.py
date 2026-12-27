@@ -110,7 +110,7 @@ def run_inference(model, image_array, patch_size=None, stride=None, device=None)
     col_starts = _calc_starts(w, patch_size, stride)
 
     model.eval()
-    with torch.no_grad():
+    with torch.inference_mode():
         for r in tqdm(row_starts, desc="Inference", leave=False):
             for col in col_starts:
                 img_patch = image_array[:, r:r + patch_size, col:col + patch_size]

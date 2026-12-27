@@ -8,7 +8,9 @@ import io
 import math
 import time
 import logging
+import threading
 import numpy as np
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple, Callable, TypeVar
 
 T = TypeVar('T')
@@ -36,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 # GEE初始化状态标记
 _gee_initialized = False
+_init_lock = threading.Lock()  # 防止并发线程重复初始化 GEE
 
 
 def _get_ee():
@@ -114,15 +117,22 @@ def _retry(max_retries: int = 3, base_delay: float = 2.0, backoff: float = 2.0):
 
 def initialize_gee(max_retries: int = 3):
     """
-    初始化Google Earth Engine连接（自动重试）
+    初始化Google Earth Engine连接（自动重试，线程安全）
 
     Args:
         max_retries: 网络故障时的初始化重试次数
     """
-    global _gee_initialized
-
     if _gee_initialized:
         return
+    with _init_lock:
+        if _gee_initialized:
+            return
+        _initialize_gee_impl(max_retries)
+
+
+def _initialize_gee_impl(max_retries: int = 3):
+    """GEE 初始化实际逻辑 (调用方需持有 _init_lock 或单线程调用)"""
+    global _gee_initialized
 
     _log_network_env()
     _ee = _get_ee()
@@ -417,26 +427,40 @@ def fetch_embedding_imagery(geojson: Dict, year: int = 2024,
     # 检查缓存
     cached_patches, missing_patches = cache.check_patches(patches)
 
-    # 下载缺失的patches
+    # 下载缺失的patches (并发下载；失败的patch不写入缓存，便于下次重试)
     if missing_patches:
         total_missing = len(missing_patches)
-        logger.info(f"Downloading {total_missing} missing patches from GEE...")
-        for i, patch in enumerate(missing_patches):
-            try:
-                arr = download_patch(patch)
-                cache.save_patch(patch, arr)
-            except Exception as e:
-                logger.error(f"Failed to download patch {patch.patch_id}: {e}")
-                arr = np.zeros((InferenceConfig.EMBEDDING_BANDS,
-                                InferenceConfig.PATCH_PIXELS,
-                                InferenceConfig.PATCH_PIXELS), dtype=np.float32)
-                cache.save_patch(patch, arr)
-            finally:
-                patch.cached = True
-                cached_patches.append(patch)
+        max_workers = min(3, total_missing)
+        logger.info(f"Downloading {total_missing} missing patches from GEE "
+                    f"(parallel, workers={max_workers})...")
+        failed_patches = []
+        done = 0
+        with ThreadPoolExecutor(max_workers=max_workers,
+                                thread_name_prefix='gee_dl') as pool:
+            future_map = {pool.submit(download_patch, p): p for p in missing_patches}
+            for fut in as_completed(future_map):
+                patch = future_map[fut]
+                try:
+                    arr = fut.result()
+                    # 在主线程顺序写缓存，避免多线程并发写 SQLite
+                    cache.save_patch(patch, arr)
+                    patch.cached = True
+                    cached_patches.append(patch)
+                except Exception as e:
+                    logger.error(f"Failed to download patch {patch.patch_id}: {e}")
+                    failed_patches.append(patch.patch_id)
+                done += 1
                 if progress_callback:
-                    progress_callback(i + 1, total_missing,
-                                      f"下载 patch {i+1}/{total_missing}")
+                    progress_callback(done, total_missing,
+                                      f"下载 patch {done}/{total_missing}")
+
+        if failed_patches:
+            raise RuntimeError(
+                f"{len(failed_patches)}/{total_missing} 个 patch 下载失败"
+                f"(未写入缓存，可重新运行任务重试): "
+                f"{', '.join(failed_patches[:5])}"
+                f"{'...' if len(failed_patches) > 5 else ''}"
+            )
     else:
         logger.info("All patches cached, using local data")
         if progress_callback:
