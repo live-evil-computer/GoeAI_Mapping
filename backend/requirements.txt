@@ -16,6 +16,9 @@ torch
 rasterio
 numpy
 
+# 模型评估指标 (训练模式使用)
+scikit-learn
+
 # 图像处理
 Pillow
 

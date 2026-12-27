@@ -8,9 +8,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from dotenv import load_dotenv
 load_dotenv()
-os.environ['HTTP_PROXY'] = 'http://127.0.0.1:1099'
-os.environ['HTTPS_PROXY'] = 'http://127.0.0.1:1099'
-os.environ['NO_PROXY'] = 'localhost,127.0.0.1'
+# 如需代理，取消注释并填入代理地址
+# os.environ['HTTP_PROXY'] = 'http://127.0.0.1:7890'
+# os.environ['HTTPS_PROXY'] = 'http://127.0.0.1:7890'
+# os.environ['NO_PROXY'] = 'localhost,127.0.0.1'
 
 import ee
 import torch

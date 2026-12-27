@@ -12,8 +12,9 @@ import tempfile
 from typing import Dict, List, Optional, Any
 
 # 加载 .env 环境变量 (必须在其他模块导入之前执行)
+# 按 backend/.env 的绝对路径加载，避免从其他工作目录启动时找不到
 from dotenv import load_dotenv
-load_dotenv()
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
 
 from pydantic import BaseModel, Field
 
@@ -137,6 +138,8 @@ storage_service = StorageService()
 
 
 # ==================== API 端点 ====================
+# 说明: 涉及 GEE 下载/模型推理/栅格读写的耗时接口使用同步 def (不带 async)，
+# FastAPI 会自动将其放入线程池执行，避免阻塞事件循环影响其他请求
 
 @app.on_event("startup")
 async def startup_event():
@@ -166,7 +169,7 @@ async def health_check():
 
 
 @app.post("/api/fetch-imagery", response_model=FetchImageryResponse)
-async def api_fetch_imagery(request: FetchImageryRequest):
+def api_fetch_imagery(request: FetchImageryRequest):
     """
     API端点: 下载64波段 Satellite Embedding 影像 + 生成RGB预览
     下载完成后返回 task_id，前端可用该 task_id 调用 /api/predict-from-task 执行预测
@@ -212,7 +215,7 @@ async def api_fetch_imagery(request: FetchImageryRequest):
 
 
 @app.post("/api/fetch-embedding-preview")
-async def api_fetch_embedding_preview(request: PredictRequest):
+def api_fetch_embedding_preview(request: PredictRequest):
     """
     API端点: 仅获取Embedding影像并生成RGB预览 (不运行模型推理)
     用于在地图上展示Satellite Embedding可视化
@@ -239,7 +242,7 @@ async def api_fetch_embedding_preview(request: PredictRequest):
 
 
 @app.post("/api/predict", response_model=PredictResponse)
-async def api_predict(request: PredictRequest):
+def api_predict(request: PredictRequest):
     """
     API端点 2: 水稻预测
     接收ROI坐标，执行完整的GEE数据获取 + 模型推理 + 可视化流程
@@ -268,7 +271,7 @@ async def api_predict(request: PredictRequest):
 
 
 @app.post("/api/predict-from-task", response_model=PredictResponse)
-async def api_predict_from_task(request: PredictFromTaskRequest):
+def api_predict_from_task(request: PredictFromTaskRequest):
     """
     API端点: 基于已下载的影像(task_id)执行预测
     需先调用 /api/fetch-imagery 获取 task_id
@@ -304,7 +307,7 @@ async def api_predict_from_task(request: PredictFromTaskRequest):
 
 
 @app.post("/api/threshold-from-task", response_model=PredictResponse)
-async def api_threshold_from_task(request: ThresholdFromTaskRequest):
+def api_threshold_from_task(request: ThresholdFromTaskRequest):
     """
     API端点: 基于已缓存的 prob_map + 新阈值，重新生成可视化 + 统计 (无需重新推理)
     优先从 TaskManager 获取 prob_map (predict task_id)，兼容旧 _temp_storage
@@ -586,7 +589,7 @@ class SavePredictionRequest(BaseModel):
 
 
 @app.post("/api/storage/save")
-async def api_save_prediction(request: SavePredictionRequest):
+def api_save_prediction(request: SavePredictionRequest):
     """存储当前预测结果 (prob_map + threshold → 分类 GeoTIFF)"""
     task = task_manager.get_task(request.predict_task_id)
     if not task:
@@ -622,7 +625,7 @@ async def api_list_predictions():
 
 
 @app.get("/api/storage/{pred_id}")
-async def api_get_prediction(pred_id: str):
+def api_get_prediction(pred_id: str):
     """获取已存储预测结果的叠加图"""
     result = storage_service.get_prediction_overlay(pred_id)
     if not result:
@@ -660,7 +663,7 @@ class ModelSelectRequest(BaseModel):
 
 
 @app.get("/api/models")
-async def api_list_models():
+def api_list_models():
     """列出所有可用架构、权重及当前模型信息"""
     architectures = scan_architectures()
     current = get_current_model_info()
@@ -672,7 +675,7 @@ async def api_list_models():
 
 
 @app.post("/api/models/select")
-async def api_select_model(request: ModelSelectRequest):
+def api_select_model(request: ModelSelectRequest):
     """切换当前模型架构和权重"""
     try:
         result = select_model(request.arch, request.weight)

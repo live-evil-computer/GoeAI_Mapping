@@ -30,6 +30,11 @@ backend/storage/
 .vscode/
 .idea/
 
+# 运行时产物
+server.pid
+*.log
+code.zip
+
 # OS
 Thumbs.db
 Desktop.ini
