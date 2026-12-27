@@ -82,6 +82,9 @@ class StorageService:
         if 'name' not in cols:
             conn.execute("ALTER TABLE predictions ADD COLUMN name TEXT")
             logger.info("Migrated: added 'name' column")
+        if 'owner' not in cols:
+            conn.execute("ALTER TABLE predictions ADD COLUMN owner TEXT")
+            logger.info("Migrated: added 'owner' column (历史记录无归属用户，不展示给任何账号)")
 
         # 检查是否有 UNIQUE(year) 约束 (旧版)
         sql_schema = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='predictions'").fetchone()
@@ -129,10 +132,12 @@ class StorageService:
         year: int,
         threshold: float,
         name: Optional[str] = None,
+        owner: Optional[str] = None,
     ) -> Dict:
         """
         保存预测结果为分类 GeoTIFF + SQLite 记录
         同年份可存多条，每条对应独立 ROI。
+        owner: 记录归属用户名 (用于数据隔离)
         """
         import rasterio
         from rasterio.transform import from_bounds
@@ -177,14 +182,14 @@ class StorageService:
             INSERT INTO predictions
             (id, year, name, threshold, west, south, east, north,
              width, height, scale, rice_pixels, total_pixels,
-             rice_ratio, rice_area_km2, file_path, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             rice_ratio, rice_area_km2, file_path, created_at, owner)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             pred_id, year, name, threshold,
             bounds['west'], bounds['south'], bounds['east'], bounds['north'],
             w, h, scale, rice_pixels, total_valid,
             round(rice_ratio, 4), round(rice_area_km2, 2),
-            file_path, datetime.now().isoformat()
+            file_path, datetime.now().isoformat(), owner
         ))
         conn.commit()
         conn.close()
@@ -200,23 +205,30 @@ class StorageService:
             'file_size_kb': round(file_size_kb, 1),
         }
 
-    def list_predictions(self, year: Optional[int] = None) -> List[Dict]:
-        """列出已存储的预测结果，可按年份筛选"""
+    def list_predictions(self, year: Optional[int] = None,
+                         owner: Optional[str] = None) -> List[Dict]:
+        """列出已存储的预测结果，可按年份/归属用户筛选"""
         conn = sqlite3.connect(self.db_path)
+        where, params = [], []
         if year:
-            rows = conn.execute("""
-                SELECT id, year, name, threshold, west, south, east, north,
-                       width, height, scale, rice_pixels, total_pixels,
-                       rice_ratio, rice_area_km2, created_at
-                FROM predictions WHERE year = ? ORDER BY created_at DESC
-            """, (year,)).fetchall()
+            where.append("year = ?")
+            params.append(year)
+        if owner is not None:
+            where.append("owner = ?")
+            params.append(owner)
+        sql = """
+            SELECT id, year, name, threshold, west, south, east, north,
+                   width, height, scale, rice_pixels, total_pixels,
+                   rice_ratio, rice_area_km2, created_at
+            FROM predictions
+        """
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        if year:
+            sql += " ORDER BY created_at DESC"
         else:
-            rows = conn.execute("""
-                SELECT id, year, name, threshold, west, south, east, north,
-                       width, height, scale, rice_pixels, total_pixels,
-                       rice_ratio, rice_area_km2, created_at
-                FROM predictions ORDER BY year DESC, created_at DESC
-            """).fetchall()
+            sql += " ORDER BY year DESC, created_at DESC"
+        rows = conn.execute(sql, params).fetchall()
         conn.close()
 
         return [
@@ -234,7 +246,8 @@ class StorageService:
             for r in rows
         ]
 
-    def get_prediction_overlay(self, pred_id: str) -> Optional[Dict]:
+    def get_prediction_overlay(self, pred_id: str,
+                               owner: Optional[str] = None) -> Optional[Dict]:
         """加载已存储的预测结果，转为 RGBA PNG 叠加图"""
         import base64
         import io
@@ -242,13 +255,17 @@ class StorageService:
         import rasterio
 
         conn = sqlite3.connect(self.db_path)
-        row = conn.execute(
+        sql = (
             "SELECT year, name, threshold, west, south, east, north, "
             "width, height, scale, rice_pixels, total_pixels, "
             "rice_ratio, rice_area_km2, file_path "
-            "FROM predictions WHERE id = ?",
-            (pred_id,)
-        ).fetchone()
+            "FROM predictions WHERE id = ?"
+        )
+        params = [pred_id]
+        if owner is not None:
+            sql += " AND owner = ?"
+            params.append(owner)
+        row = conn.execute(sql, params).fetchone()
         conn.close()
 
         if not row:
@@ -287,13 +304,16 @@ class StorageService:
             }
         }
 
-    def get_prediction_file(self, pred_id: str) -> Optional[str]:
+    def get_prediction_file(self, pred_id: str,
+                            owner: Optional[str] = None) -> Optional[str]:
         """返回已存储预测的 GeoTIFF 文件路径，用于直接下载"""
         conn = sqlite3.connect(self.db_path)
-        row = conn.execute(
-            "SELECT name, file_path FROM predictions WHERE id = ?",
-            (pred_id,)
-        ).fetchone()
+        sql = "SELECT name, file_path FROM predictions WHERE id = ?"
+        params = [pred_id]
+        if owner is not None:
+            sql += " AND owner = ?"
+            params.append(owner)
+        row = conn.execute(sql, params).fetchone()
         conn.close()
 
         if not row:
@@ -305,20 +325,30 @@ class StorageService:
 
         return file_path
 
-    def rename_prediction(self, pred_id: str, name: str) -> bool:
+    def rename_prediction(self, pred_id: str, name: str,
+                          owner: Optional[str] = None) -> bool:
         """重命名预测记录"""
         conn = sqlite3.connect(self.db_path)
-        cur = conn.execute("UPDATE predictions SET name = ? WHERE id = ?", (name, pred_id))
+        sql = "UPDATE predictions SET name = ? WHERE id = ?"
+        params = [name, pred_id]
+        if owner is not None:
+            sql += " AND owner = ?"
+            params.append(owner)
+        cur = conn.execute(sql, params)
         conn.commit()
         conn.close()
         return cur.rowcount > 0
 
-    def delete_prediction(self, pred_id: str) -> bool:
+    def delete_prediction(self, pred_id: str,
+                          owner: Optional[str] = None) -> bool:
         """删除已存储的预测结果"""
         conn = sqlite3.connect(self.db_path)
-        row = conn.execute(
-            "SELECT file_path FROM predictions WHERE id = ?", (pred_id,)
-        ).fetchone()
+        sql = "SELECT file_path FROM predictions WHERE id = ?"
+        params = [pred_id]
+        if owner is not None:
+            sql += " AND owner = ?"
+            params.append(owner)
+        row = conn.execute(sql, params).fetchone()
         if not row:
             conn.close()
             return False

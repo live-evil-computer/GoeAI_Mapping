@@ -11,6 +11,43 @@ const API_BASE = (window.location.origin === 'null' || window.location.origin ==
     ? 'http://localhost:8000'
     : window.location.origin;
 
+// ==================== 登录认证 ====================
+// 任何业务接口返回 401 时自动跳转登录页
+const _rawFetch = window.fetch.bind(window);
+window.fetch = async (...args) => {
+    const resp = await _rawFetch(...args);
+    const url = typeof args[0] === 'string' ? args[0] : ((args[0] && args[0].url) || '');
+    if (resp.status === 401 && !url.includes('/api/auth/')) {
+        window.location.href = '/login';
+    }
+    return resp;
+};
+
+// 顶部显示当前用户 + 退出登录按钮
+async function initAuthUI() {
+    try {
+        const res = await fetch('/api/auth/me');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.authenticated) return;
+        const badge = document.getElementById('currentUser');
+        const btn = document.getElementById('logoutBtn');
+        if (badge) {
+            badge.textContent = '👤 ' + data.username;
+            badge.style.display = '';
+        }
+        if (btn) {
+            btn.style.display = '';
+            btn.addEventListener('click', async () => {
+                try { await fetch('/api/auth/logout', { method: 'POST' }); } catch (e) { /* ignore */ }
+                window.location.href = '/login';
+            });
+        }
+    } catch (e) {
+        console.warn('Auth check failed:', e);
+    }
+}
+
 // ==================== 状态 ====================
 let map = null;
 let drawnItems = null;
@@ -721,6 +758,7 @@ document.addEventListener('DOMContentLoaded', function() {
     document.getElementById('startTrainingBtn').addEventListener('click', startTraining);
 
     checkBackendHealth();
+    initAuthUI();
     loadDatasetList();
     loadTrainingDatasets();
     loadBaseWeights();

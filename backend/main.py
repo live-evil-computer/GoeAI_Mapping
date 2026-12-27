@@ -18,10 +18,10 @@ load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
 
 from pydantic import BaseModel, Field
 
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, HTTPException, UploadFile, File, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, RedirectResponse
 
 # 将backend目录添加到path，确保模块导入
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -35,6 +35,7 @@ from services.prediction_service import (
 from services.cache_service import PatchCache
 from services.task_manager import TaskManager
 from services.storage_service import StorageService
+from services.auth_service import AuthService, COOKIE_NAME, SESSION_TTL, REMEMBER_TTL
 
 # ==================== 日志配置 ====================
 logging.basicConfig(
@@ -135,6 +136,65 @@ _MAX_TEMP_ITEMS = 5
 # ==================== 任务队列管理器 ====================
 task_manager = TaskManager(max_workers=2, timeout_seconds=600)  # 全局默认600s，任务级超时在create_task中覆盖
 storage_service = StorageService()
+auth_service = AuthService()
+
+
+# ==================== 登录认证 ====================
+_PUBLIC_API_PATHS = {'/api/health', '/api/docs', '/api/redoc', '/api/openapi.json'}
+
+
+def _current_user(request: Request) -> Optional[str]:
+    """从 Cookie 解析当前登录用户 (未登录返回 None)"""
+    return auth_service.verify_token(request.cookies.get(COOKIE_NAME))
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    """除公开路径外，所有 /api/* 接口都要求登录"""
+    path = request.url.path
+    if path.startswith('/api/') and not path.startswith('/api/auth/') \
+            and path not in _PUBLIC_API_PATHS:
+        username = _current_user(request)
+        if not username:
+            return JSONResponse(status_code=401, content={'detail': '未登录或登录已过期'})
+        request.state.username = username
+    return await call_next(request)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(..., description="用户名")
+    password: str = Field(..., description="密码")
+    remember: bool = Field(False, description="记住登录状态 7 天")
+
+
+@app.post("/api/auth/login")
+async def api_auth_login(payload: LoginRequest, response: Response):
+    """登录: 校验账号密码并写入 HttpOnly Cookie 会话"""
+    if not auth_service.verify_credentials(payload.username, payload.password):
+        raise HTTPException(status_code=401, detail='用户名或密码错误')
+    ttl = REMEMBER_TTL if payload.remember else SESSION_TTL
+    token = auth_service.create_token(payload.username, ttl)
+    response.set_cookie(
+        COOKIE_NAME, token,
+        httponly=True, samesite='lax', path='/',
+        max_age=ttl if payload.remember else None,
+    )
+    logger.info(f"User login: {payload.username} (remember={payload.remember})")
+    return {'status': 'success', 'username': payload.username}
+
+
+@app.post("/api/auth/logout")
+async def api_auth_logout(response: Response):
+    """退出登录: 清除会话 Cookie"""
+    response.delete_cookie(COOKIE_NAME, path='/')
+    return {'status': 'success'}
+
+
+@app.get("/api/auth/me")
+async def api_auth_me(request: Request):
+    """当前登录状态"""
+    username = _current_user(request)
+    return {'authenticated': username is not None, 'username': username}
 
 
 # ==================== API 端点 ====================
@@ -307,13 +367,13 @@ def api_predict_from_task(request: PredictFromTaskRequest):
 
 
 @app.post("/api/threshold-from-task", response_model=PredictResponse)
-def api_threshold_from_task(request: ThresholdFromTaskRequest):
+def api_threshold_from_task(request: ThresholdFromTaskRequest, http_req: Request):
     """
     API端点: 基于已缓存的 prob_map + 新阈值，重新生成可视化 + 统计 (无需重新推理)
     优先从 TaskManager 获取 prob_map (predict task_id)，兼容旧 _temp_storage
     """
-    # 优先从 TaskManager 获取
-    task = task_manager.get_task(request.task_id)
+    # 优先从 TaskManager 获取 (仅限当前用户的预测任务)
+    task = task_manager.get_task(request.task_id, owner=http_req.state.username)
     if task and task.status == 'completed' and task.prob_map is not None:
         try:
             result = threshold_from_prob_map(
@@ -362,7 +422,7 @@ def api_threshold_from_task(request: ThresholdFromTaskRequest):
 # ==================== 任务队列 API (GEE 风格) ====================
 
 @app.post("/api/tasks/download")
-async def api_create_download_task(request: DownloadTaskRequest):
+async def api_create_download_task(request: DownloadTaskRequest, http_req: Request):
     """创建异步下载任务，立即返回 task_id，后台执行 64 波段下载"""
     geojson_dict = {
         "type": request.geojson.type,
@@ -372,14 +432,15 @@ async def api_create_download_task(request: DownloadTaskRequest):
         task_type='download',
         description=f'下载影像 {request.year}',
         roi_geojson=geojson_dict,
-        year=request.year
+        year=request.year,
+        owner=http_req.state.username,
     )
     task_manager.submit_download(task_id, geojson_dict, request.year)
     return {"task_id": task_id, "status": "pending"}
 
 
 @app.post("/api/tasks/preview")
-async def api_create_preview_task(request: DownloadTaskRequest):
+async def api_create_preview_task(request: DownloadTaskRequest, http_req: Request):
     """创建异步预览任务，3 波段 RGB 快速预览"""
     geojson_dict = {
         "type": request.geojson.type,
@@ -389,16 +450,17 @@ async def api_create_preview_task(request: DownloadTaskRequest):
         task_type='preview',
         description=f'预览影像 {request.year}',
         roi_geojson=geojson_dict,
-        year=request.year
+        year=request.year,
+        owner=http_req.state.username,
     )
     task_manager.submit_preview(task_id, geojson_dict, request.year)
     return {"task_id": task_id, "status": "pending"}
 
 
 @app.post("/api/tasks/predict")
-async def api_create_predict_task(request: PredictTaskRequest):
+async def api_create_predict_task(request: PredictTaskRequest, http_req: Request):
     """创建异步预测任务，基于已完成的下载任务执行推理"""
-    download_task = task_manager.get_task(request.download_task_id)
+    download_task = task_manager.get_task(request.download_task_id, owner=http_req.state.username)
     if not download_task:
         raise HTTPException(status_code=404, detail=f"下载任务 {request.download_task_id} 不存在")
     if download_task.status != 'completed':
@@ -409,16 +471,17 @@ async def api_create_predict_task(request: PredictTaskRequest):
 
     task_id = task_manager.create_task(
         task_type='predict',
-        description='水稻预测'
+        description='水稻预测',
+        owner=http_req.state.username,
     )
     task_manager.submit_predict(task_id, request.download_task_id, request.threshold)
     return {"task_id": task_id, "status": "pending"}
 
 
 @app.get("/api/tasks")
-async def api_list_tasks():
-    """列出所有任务及其状态"""
-    tasks = task_manager.get_all_tasks()
+async def api_list_tasks(http_req: Request):
+    """列出当前用户的任务及其状态"""
+    tasks = task_manager.get_all_tasks(owner=http_req.state.username)
     return {
         "tasks": [
             {
@@ -440,9 +503,9 @@ async def api_list_tasks():
 
 
 @app.get("/api/tasks/{task_id}")
-async def api_get_task(task_id: str):
+async def api_get_task(task_id: str, http_req: Request):
     """查询单个任务状态"""
-    task = task_manager.get_task(task_id)
+    task = task_manager.get_task(task_id, owner=http_req.state.username)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     return {
@@ -461,23 +524,23 @@ async def api_get_task(task_id: str):
 
 
 @app.delete("/api/tasks/{task_id}")
-async def api_delete_task(task_id: str):
+async def api_delete_task(task_id: str, http_req: Request):
     """删除已完成/失败的任务"""
-    task = task_manager.get_task(task_id)
+    task = task_manager.get_task(task_id, owner=http_req.state.username)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     if task.status in ('pending', 'running'):
         raise HTTPException(status_code=400, detail="无法删除正在运行的任务")
-    task_manager.delete_task(task_id)
+    task_manager.delete_task(task_id, owner=http_req.state.username)
     return {"status": "success", "message": "任务已删除"}
 
 
 @app.post("/api/tasks/{task_id}/cancel")
-async def api_cancel_task(task_id: str):
+async def api_cancel_task(task_id: str, http_req: Request):
     """取消正在运行或等待中的任务"""
-    success = task_manager.cancel_task(task_id)
+    success = task_manager.cancel_task(task_id, owner=http_req.state.username)
     if not success:
-        task = task_manager.get_task(task_id)
+        task = task_manager.get_task(task_id, owner=http_req.state.username)
         if not task:
             raise HTTPException(status_code=404, detail="任务不存在")
         raise HTTPException(status_code=400, detail="只能取消等待中或运行中的任务")
@@ -589,9 +652,9 @@ class SavePredictionRequest(BaseModel):
 
 
 @app.post("/api/storage/save")
-def api_save_prediction(request: SavePredictionRequest):
+def api_save_prediction(request: SavePredictionRequest, http_req: Request):
     """存储当前预测结果 (prob_map + threshold → 分类 GeoTIFF)"""
-    task = task_manager.get_task(request.predict_task_id)
+    task = task_manager.get_task(request.predict_task_id, owner=http_req.state.username)
     if not task:
         raise HTTPException(status_code=404, detail=f"任务 {request.predict_task_id} 不存在")
     if task.status != 'completed':
@@ -607,6 +670,7 @@ def api_save_prediction(request: SavePredictionRequest):
             scale=task.scale,
             year=request.year,
             threshold=request.threshold,
+            owner=http_req.state.username,
         )
         return {"status": "success", "prediction": result}
     except Exception as e:
@@ -615,37 +679,40 @@ def api_save_prediction(request: SavePredictionRequest):
 
 
 @app.get("/api/storage")
-async def api_list_predictions():
-    """列出所有已存储的预测结果"""
+async def api_list_predictions(http_req: Request):
+    """列出当前用户已存储的预测结果"""
     try:
-        predictions = storage_service.list_predictions()
+        predictions = storage_service.list_predictions(owner=http_req.state.username)
         return {"status": "success", "predictions": predictions}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/storage/{pred_id}")
-def api_get_prediction(pred_id: str):
+def api_get_prediction(pred_id: str, http_req: Request):
     """获取已存储预测结果的叠加图"""
-    result = storage_service.get_prediction_overlay(pred_id)
+    result = storage_service.get_prediction_overlay(
+        pred_id, owner=http_req.state.username)
     if not result:
         raise HTTPException(status_code=404, detail="预测结果不存在")
     return {"status": "success", **result}
 
 
 @app.delete("/api/storage/{pred_id}")
-async def api_delete_prediction(pred_id: str):
+async def api_delete_prediction(pred_id: str, http_req: Request):
     """删除已存储的预测结果"""
-    deleted = storage_service.delete_prediction(pred_id)
+    deleted = storage_service.delete_prediction(
+        pred_id, owner=http_req.state.username)
     if not deleted:
         raise HTTPException(status_code=404, detail="预测结果不存在")
     return {"status": "success", "message": "已删除"}
 
 
 @app.get("/api/storage/{pred_id}/download")
-async def api_download_prediction(pred_id: str):
+async def api_download_prediction(pred_id: str, http_req: Request):
     """下载单条预测结果的 GeoTIFF 文件"""
-    file_path = storage_service.get_prediction_file(pred_id)
+    file_path = storage_service.get_prediction_file(
+        pred_id, owner=http_req.state.username)
     if not file_path:
         raise HTTPException(status_code=404, detail="预测结果不存在")
     return FileResponse(
@@ -690,9 +757,10 @@ class RenameRequest(BaseModel):
 
 
 @app.put("/api/storage/{pred_id}/rename")
-async def api_rename_prediction(pred_id: str, request: RenameRequest):
+async def api_rename_prediction(pred_id: str, request: RenameRequest, http_req: Request):
     """重命名预测记录"""
-    renamed = storage_service.rename_prediction(pred_id, request.name)
+    renamed = storage_service.rename_prediction(
+        pred_id, request.name, owner=http_req.state.username)
     if not renamed:
         raise HTTPException(status_code=404, detail="预测结果不存在")
     return {"status": "success", "message": "已重命名"}
@@ -719,7 +787,7 @@ class TrainingPrepareRequest(BaseModel):
 
 
 @app.post("/api/training/preview-labels")
-async def api_training_preview_labels(request: TrainingLabelPreviewRequest):
+async def api_training_preview_labels(request: TrainingLabelPreviewRequest, http_req: Request):
     """
     创建异步伪标签预览任务
     返回 task_id，前端轮询 /api/tasks/{task_id} 获取结果
@@ -734,7 +802,8 @@ async def api_training_preview_labels(request: TrainingLabelPreviewRequest):
         description=f'伪标签预览 {request.year}',
         roi_geojson=geojson_dict,
         year=request.year,
-        timeout_seconds=600  # 伪标签预览最多10分钟
+        timeout_seconds=600,  # 伪标签预览最多10分钟
+        owner=http_req.state.username,
     )
     task_manager.submit_label_preview(
         task_id, geojson_dict, request.year,
@@ -744,7 +813,7 @@ async def api_training_preview_labels(request: TrainingLabelPreviewRequest):
 
 
 @app.post("/api/training/prepare-data")
-async def api_training_prepare_data(request: TrainingPrepareRequest):
+async def api_training_prepare_data(request: TrainingPrepareRequest, http_req: Request):
     """
     创建异步训练数据准备任务
     流程: 光学影像合成 → TriMask-RVW → Embedding下载 → 256×256切分 → 存储
@@ -759,7 +828,8 @@ async def api_training_prepare_data(request: TrainingPrepareRequest):
         description=f'训练数据准备 {request.year}',
         roi_geojson=geojson_dict,
         year=request.year,
-        timeout_seconds=3600  # 训练数据准备最长1小时（含大量patch下载）
+        timeout_seconds=3600,  # 训练数据准备最长1小时（含大量patch下载）
+        owner=http_req.state.username,
     )
     task_manager.submit_training_data_gen(
         task_id, geojson_dict, request.year,
@@ -832,7 +902,7 @@ async def api_training_list_models():
 
 
 @app.post("/api/training/start")
-async def api_training_start(request: TrainingStartRequest):
+async def api_training_start(request: TrainingStartRequest, http_req: Request):
     """启动异步训练任务"""
     # 验证数据集存在
     from training.data_prep import list_datasets
@@ -849,6 +919,7 @@ async def api_training_start(request: TrainingStartRequest):
         task_type='training',
         description=f"训练 {request.dataset_name} ({request.mode}, R{request.rounds})",
         timeout_seconds=7200,  # 模型训练最长2小时
+        owner=http_req.state.username,
     )
 
     train_config = {
@@ -889,20 +960,28 @@ if os.path.exists(frontend_path):
     # 挂载整个frontend目录 (用于其他静态资源)
     app.mount("/frontend", StaticFiles(directory=frontend_path), name="frontend-assets")
 
-    @app.get("/", response_class=HTMLResponse)
-    async def serve_frontend():
-        """提供前端首页"""
-        with open(os.path.join(frontend_path, 'index.html'), 'r', encoding='utf-8') as f:
+    def _read_frontend_file(filename: str) -> str:
+        with open(os.path.join(frontend_path, filename), 'r', encoding='utf-8') as f:
             return f.read()
 
+    @app.get("/login", response_class=HTMLResponse)
+    async def serve_login():
+        """登录页"""
+        return _read_frontend_file('login.html')
+
+    @app.get("/", response_class=HTMLResponse)
+    async def serve_frontend(request: Request):
+        """提供前端首页 (需登录)"""
+        if not _current_user(request):
+            return RedirectResponse('/login')
+        return _read_frontend_file('index.html')
+
     @app.get("/training", response_class=HTMLResponse)
-    async def serve_training():
-        """提供训练模式页面"""
-        training_html = os.path.join(frontend_path, 'training.html')
-        if os.path.exists(training_html):
-            with open(training_html, 'r', encoding='utf-8') as f:
-                return f.read()
-        return "<h1>训练页面尚未创建</h1>"
+    async def serve_training(request: Request):
+        """提供训练模式页面 (需登录)"""
+        if not _current_user(request):
+            return RedirectResponse('/login')
+        return _read_frontend_file('training.html')
 
 
 if __name__ == '__main__':

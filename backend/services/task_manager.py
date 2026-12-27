@@ -36,6 +36,7 @@ class TaskInfo:
     completed_at: Optional[float] = None
     roi_geojson: Optional[Dict] = None
     year: Optional[int] = None
+    owner: Optional[str] = None                # 任务归属用户 (用于数据隔离)
     timeout_seconds: Optional[float] = None  # 任务级超时 (None=使用全局默认值)
     cancelled: bool = False                   # 取消标记，线程 worker 检查此标记提前退出
 
@@ -67,7 +68,8 @@ class TaskManager:
     def create_task(self, task_type: str, description: str,
                     roi_geojson: Optional[Dict] = None,
                     year: Optional[int] = None,
-                    timeout_seconds: Optional[float] = None) -> str:
+                    timeout_seconds: Optional[float] = None,
+                    owner: Optional[str] = None) -> str:
         """创建新任务，返回 task_id"""
         task_id = uuid.uuid4().hex[:12]
         task = TaskInfo(
@@ -77,6 +79,7 @@ class TaskManager:
             roi_geojson=roi_geojson,
             year=year,
             timeout_seconds=timeout_seconds,
+            owner=owner,
         )
         with self._lock:
             self._tasks[task_id] = task
@@ -493,27 +496,34 @@ class TaskManager:
             task.progress = current / total if total > 0 else 1.0
             task.progress_message = message
 
-    def get_task(self, task_id: str) -> Optional[TaskInfo]:
-        """获取单个任务 (含超时检测)"""
+    def get_task(self, task_id: str, owner: Optional[str] = None) -> Optional[TaskInfo]:
+        """获取单个任务 (含超时检测)；传入 owner 时只返回该用户自己的任务"""
         with self._lock:
             task = self._tasks.get(task_id)
             if not task:
                 return None
+            if owner is not None and task.owner != owner:
+                return None
             self._check_timeout(task)
             return task
 
-    def get_all_tasks(self) -> List[TaskInfo]:
-        """获取所有任务 (按创建时间降序)"""
+    def get_all_tasks(self, owner: Optional[str] = None) -> List[TaskInfo]:
+        """获取任务列表 (按创建时间降序)；传入 owner 时只返回该用户自己的任务"""
         with self._lock:
             for t in self._tasks.values():
                 self._check_timeout(t)
-            return sorted(self._tasks.values(), key=lambda t: t.created_at, reverse=True)
+            tasks = self._tasks.values()
+            if owner is not None:
+                tasks = [t for t in tasks if t.owner == owner]
+            return sorted(tasks, key=lambda t: t.created_at, reverse=True)
 
-    def delete_task(self, task_id: str) -> bool:
+    def delete_task(self, task_id: str, owner: Optional[str] = None) -> bool:
         """删除任务 (仅允许删除已完成/失败/超时的任务)"""
         with self._lock:
             task = self._tasks.get(task_id)
             if not task:
+                return False
+            if owner is not None and task.owner != owner:
                 return False
             if task.status in ('pending', 'running'):
                 return False
@@ -522,11 +532,13 @@ class TaskManager:
             logger.info(f"Task {task_id} deleted")
             return True
 
-    def cancel_task(self, task_id: str) -> bool:
+    def cancel_task(self, task_id: str, owner: Optional[str] = None) -> bool:
         """取消正在运行或等待中的任务，保留在队列中，状态变为 cancelled"""
         with self._lock:
             task = self._tasks.get(task_id)
             if not task:
+                return False
+            if owner is not None and task.owner != owner:
                 return False
             if task.status not in ('pending', 'running'):
                 return False
