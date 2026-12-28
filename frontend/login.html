@@ -6,49 +6,239 @@
     <title>登录 - GeoAI Rice Mapping</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
+
         html, body {
             height: 100%;
-            font-family: 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif;
-            background: radial-gradient(circle at 30% 20%, #22364f 0%, #121a26 55%, #0b1118 100%);
-            color: #ecf0f1;
+            font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+            color: #e8f1ff;
+            background: #050a14;
+            overflow: hidden;
+            -webkit-font-smoothing: antialiased;
         }
-        .login-wrap { height: 100%; display: flex; align-items: center; justify-content: center; padding: 20px; }
+
+        /* 深空背景: 渐变 + 网格 + 极光光斑 */
+        body::before {
+            content: '';
+            position: fixed;
+            inset: 0;
+            background:
+                radial-gradient(ellipse at 20% 15%, rgba(34, 211, 238, 0.16), transparent 45%),
+                radial-gradient(ellipse at 80% 85%, rgba(139, 92, 246, 0.18), transparent 50%),
+                radial-gradient(ellipse at 60% 10%, rgba(59, 130, 246, 0.12), transparent 40%),
+                linear-gradient(160deg, #071120 0%, #050a14 55%, #03060d 100%);
+            z-index: -2;
+        }
+
+        body::after {
+            content: '';
+            position: fixed;
+            inset: 0;
+            background-image:
+                linear-gradient(rgba(96, 150, 230, 0.07) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(96, 150, 230, 0.07) 1px, transparent 1px);
+            background-size: 44px 44px;
+            mask-image: radial-gradient(ellipse at center, #000 30%, transparent 78%);
+            -webkit-mask-image: radial-gradient(ellipse at center, #000 30%, transparent 78%);
+            z-index: -1;
+            pointer-events: none;
+        }
+
+        .login-wrap {
+            height: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+
         .login-card {
-            width: 100%; max-width: 380px;
-            background: #1a2332;
-            border: 1px solid #2c3e50;
-            border-radius: 12px;
-            box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
-            padding: 32px 28px;
+            position: relative;
+            width: 100%;
+            max-width: 390px;
+            padding: 34px 30px 30px;
+            background: rgba(9, 16, 30, 0.82);
+            backdrop-filter: blur(22px) saturate(140%);
+            border: 1px solid rgba(96, 150, 230, 0.22);
+            border-radius: 18px;
+            box-shadow:
+                0 28px 80px rgba(0, 0, 0, 0.65),
+                0 0 60px rgba(34, 211, 238, 0.07),
+                inset 0 1px 0 rgba(255, 255, 255, 0.06);
+            animation: cardIn 0.5s cubic-bezier(0.22, 0.8, 0.3, 1) both;
         }
-        .login-head { text-align: center; margin-bottom: 24px; }
-        .login-logo { font-size: 34px; display: block; margin-bottom: 8px; }
-        .login-head h1 { font-size: 20px; margin-bottom: 4px; }
-        .login-head p { font-size: 12px; color: #8a9bb0; }
-        .form-item { margin-bottom: 14px; }
-        .form-item label { display: block; font-size: 12px; color: #b8c6d6; margin-bottom: 6px; }
-        .form-item input[type="text"], .form-item input[type="password"] {
-            width: 100%; padding: 10px 12px; font-size: 14px;
-            background: #131c28; color: #ecf0f1;
-            border: 1px solid #33465c; border-radius: 6px; outline: none;
+
+        .login-card::before {
+            content: '';
+            position: absolute;
+            top: 0; left: 10%; right: 10%;
+            height: 1px;
+            background: linear-gradient(90deg, transparent, rgba(103, 232, 249, 0.75), rgba(139, 92, 246, 0.75), transparent);
         }
-        .form-item input:focus { border-color: #4fc3f7; box-shadow: 0 0 0 2px rgba(79, 195, 247, 0.18); }
+
+        @keyframes cardIn {
+            from { opacity: 0; transform: translateY(14px) scale(0.985); }
+            to   { opacity: 1; transform: none; }
+        }
+
+        .login-head { text-align: center; margin-bottom: 26px; }
+
+        .login-logo {
+            width: 54px;
+            height: 54px;
+            margin: 0 auto 12px;
+            border-radius: 15px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #67e8f9;
+            background: linear-gradient(145deg, rgba(34, 211, 238, 0.18), rgba(139, 92, 246, 0.24));
+            border: 1px solid rgba(103, 232, 249, 0.4);
+            box-shadow: 0 0 28px rgba(34, 211, 238, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+        }
+
+        .login-logo svg {
+            width: 28px;
+            height: 28px;
+            fill: none;
+            stroke: currentColor;
+            stroke-width: 1.7;
+            stroke-linecap: round;
+            stroke-linejoin: round;
+        }
+
+        .login-head h1 {
+            font-size: 20px;
+            font-weight: 700;
+            letter-spacing: 0.4px;
+            background: linear-gradient(90deg, #f8fbff 0%, #a5f3fc 60%, #c4b5fd 100%);
+            -webkit-background-clip: text;
+            background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .login-head p {
+            margin-top: 4px;
+            font-size: 11px;
+            letter-spacing: 1px;
+            color: #6f84a3;
+        }
+
+        .form-item { margin-bottom: 15px; }
+
+        .form-item label {
+            display: block;
+            font-size: 11.5px;
+            font-weight: 600;
+            letter-spacing: 0.3px;
+            color: #a9bcd8;
+            margin-bottom: 6px;
+        }
+
+        .input-wrap {
+            position: relative;
+            display: flex;
+            align-items: center;
+        }
+
+        .input-wrap svg {
+            position: absolute;
+            left: 11px;
+            width: 15px;
+            height: 15px;
+            color: #5f7391;
+            fill: none;
+            stroke: currentColor;
+            stroke-width: 1.7;
+            stroke-linecap: round;
+            stroke-linejoin: round;
+            pointer-events: none;
+            transition: color 0.18s;
+        }
+
+        .form-item input[type="text"],
+        .form-item input[type="password"] {
+            width: 100%;
+            padding: 11px 12px 11px 34px;
+            font-size: 13.5px;
+            background: rgba(7, 13, 24, 0.88);
+            color: #e8f1ff;
+            border: 1px solid rgba(96, 150, 230, 0.22);
+            border-radius: 9px;
+            outline: none;
+            transition: all 0.18s ease;
+        }
+
+        .form-item input::placeholder { color: #4f6382; }
+
+        .form-item input:focus {
+            border-color: rgba(103, 232, 249, 0.55);
+            box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.12), 0 0 20px rgba(34, 211, 238, 0.12);
+        }
+
+        .form-item input:focus + svg,
+        .input-wrap:focus-within svg { color: #22d3ee; }
+
         .remember-row {
-            display: flex; align-items: center; gap: 6px;
-            font-size: 12px; color: #b8c6d6; margin: 4px 0 16px; cursor: pointer;
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            font-size: 12px;
+            color: #a9bcd8;
+            margin: 4px 0 18px;
+            cursor: pointer;
+            user-select: none;
         }
-        .remember-row input { margin: 0; }
+
+        .remember-row input {
+            width: 14px;
+            height: 14px;
+            margin: 0;
+            accent-color: #22d3ee;
+        }
+
         .login-btn {
-            width: 100%; padding: 10px 0; font-size: 14px; font-weight: 600;
-            background: #1565c0; color: #fff; border: none; border-radius: 6px;
-            cursor: pointer; transition: background 0.15s;
+            width: 100%;
+            padding: 11px 0;
+            font-size: 14px;
+            font-weight: 700;
+            letter-spacing: 1px;
+            color: #fff;
+            border: 1px solid rgba(125, 211, 252, 0.4);
+            border-radius: 10px;
+            background: linear-gradient(135deg, #06b6d4 0%, #3b82f6 55%, #7c3aed 100%);
+            cursor: pointer;
+            transition: all 0.18s ease;
+            box-shadow: 0 8px 24px rgba(59, 130, 246, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.25);
         }
-        .login-btn:hover { background: #1976d2; }
-        .login-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+
+        .login-btn:hover:not(:disabled) {
+            transform: translateY(-1px);
+            filter: brightness(1.08);
+            box-shadow: 0 12px 30px rgba(59, 130, 246, 0.45), 0 0 22px rgba(34, 211, 238, 0.25);
+        }
+
+        .login-btn:active:not(:disabled) { transform: translateY(0); }
+
+        .login-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
         .login-error {
-            display: none; margin-top: 12px; padding: 8px 10px; border-radius: 6px;
-            background: rgba(198, 40, 40, 0.15); border: 1px solid rgba(198, 40, 40, 0.45);
-            color: #ff8a80; font-size: 12px;
+            display: none;
+            margin-top: 13px;
+            padding: 9px 11px;
+            border-radius: 8px;
+            background: rgba(248, 113, 113, 0.1);
+            border: 1px solid rgba(248, 113, 113, 0.4);
+            color: #fca5a5;
+            font-size: 12px;
+            line-height: 1.5;
+        }
+
+        .login-foot {
+            margin-top: 20px;
+            text-align: center;
+            font-size: 10px;
+            letter-spacing: 0.5px;
+            color: #4f6382;
         }
     </style>
 </head>
@@ -56,19 +246,36 @@
     <div class="login-wrap">
         <form class="login-card" id="loginForm" autocomplete="on">
             <div class="login-head">
-                <span class="login-logo">🌾</span>
+                <span class="login-logo">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M12 21c0-7 3-12 9-15-1 9-4 13-9 15zM12 21c-1-5-4-8-8-9 1 5 3 8 8 9z"/>
+                        <path d="M9 9c1.5-.8 3.3-1.1 5-1"/>
+                    </svg>
+                </span>
                 <h1>GeoAI Rice Mapping</h1>
-                <p>水稻遥感智能制图系统</p>
+                <p>SATELLITE EMBEDDING · 水稻遥感智能制图</p>
             </div>
             <div class="form-item">
                 <label for="username">用户名</label>
-                <input type="text" id="username" name="username" placeholder="请输入用户名"
-                       autocomplete="username" required />
+                <div class="input-wrap">
+                    <input type="text" id="username" name="username" placeholder="请输入用户名"
+                           autocomplete="username" required />
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <circle cx="12" cy="8" r="4"/>
+                        <path d="M4 20c1.5-4 4.5-6 8-6s6.5 2 8 6"/>
+                    </svg>
+                </div>
             </div>
             <div class="form-item">
                 <label for="password">密码</label>
-                <input type="password" id="password" name="password" placeholder="请输入密码"
-                       autocomplete="current-password" required />
+                <div class="input-wrap">
+                    <input type="password" id="password" name="password" placeholder="请输入密码"
+                           autocomplete="current-password" required />
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <rect x="5" y="11" width="14" height="9" rx="2"/>
+                        <path d="M8 11V8a4 4 0 0 1 8 0v3"/>
+                    </svg>
+                </div>
             </div>
             <label class="remember-row">
                 <input type="checkbox" id="remember" />
@@ -76,6 +283,7 @@
             </label>
             <button type="submit" class="login-btn" id="loginBtn">登 录</button>
             <div class="login-error" id="loginError"></div>
+            <div class="login-foot">GeoAI Rice Mapping · 深度学习遥感制图平台</div>
         </form>
     </div>
 

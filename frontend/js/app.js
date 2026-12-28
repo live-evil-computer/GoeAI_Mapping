@@ -325,25 +325,8 @@ function initDrawTools() {
     });
 
     map.on(L.Draw.Event.CREATED, function(e) {
-        drawnItems.clearLayers();
-        currentLayer = e.layer;
-        drawnItems.addLayer(currentLayer);
-
-        const geojson = currentLayer.toGeoJSON().geometry;
-        currentROI = geojson;
-        updateROIInfo(geojson);
-
-        document.getElementById('previewBtn').disabled = false;
-        document.getElementById('fetchEmbBtn').disabled = false;
-        document.getElementById('predictBtn').disabled = true;
-        currentDownloadTaskId = null;
-        currentPredictTaskId = null;
-        document.getElementById('predictHint').textContent = 'ROI已选定，可预览或下载影像';
-        document.getElementById('predictHint').style.color = '#aaa';
-
-        // 展开"操作"分区
-        expandSection('actions');
-        map.fitBounds(currentLayer.getBounds(), { padding: [80, 80] });
+        const geojson = e.layer.toGeoJSON().geometry;
+        applyROIGeometry(geojson, e.layer);
     });
 
     // 上传 GeoJSON
@@ -383,27 +366,7 @@ function handleGeoJSONUpload(e) {
                 return;
             }
 
-            // 添加到地图
-            if (currentLayer) {
-                drawnItems.clearLayers();
-            }
-            currentLayer = L.geoJSON(geometry, {
-                style: { color: '#1565c0', fillColor: '#1565c0', fillOpacity: 0.12, weight: 2 }
-            }).addTo(drawnItems);
-
-            currentROI = geometry;
-            updateROIInfo(geometry);
-
-            document.getElementById('previewBtn').disabled = false;
-            document.getElementById('fetchEmbBtn').disabled = false;
-            document.getElementById('predictBtn').disabled = true;
-            currentDownloadTaskId = null;
-            currentPredictTaskId = null;
-            document.getElementById('predictHint').textContent = 'ROI已选定，可预览或下载影像';
-            document.getElementById('predictHint').style.color = '#aaa';
-
-            expandSection('actions');
-            map.fitBounds(currentLayer.getBounds(), { padding: [80, 80] });
+            applyROIGeometry(geometry);
             showToast('success', `已加载 GeoJSON: ${file.name}`);
 
         } catch (err) {
@@ -413,6 +376,38 @@ function handleGeoJSONUpload(e) {
     reader.readAsText(file);
     // 重置 input 以便重复上传同一文件
     e.target.value = '';
+}
+
+// 应用 ROI 区域 (绘图/上传/示例区域共用)，并推进到下一步
+function applyROIGeometry(geometry, existingLayer) {
+    drawnItems.clearLayers();
+    if (existingLayer) {
+        currentLayer = existingLayer;
+        drawnItems.addLayer(currentLayer);
+    } else {
+        currentLayer = L.geoJSON(geometry, {
+            style: { color: '#22d3ee', fillColor: '#22d3ee', fillOpacity: 0.12, weight: 2 }
+        }).addTo(drawnItems);
+    }
+    currentROI = geometry;
+    updateROIInfo(geometry);
+
+    document.getElementById('previewBtn').disabled = false;
+    document.getElementById('fetchEmbBtn').disabled = false;
+    document.getElementById('predictBtn').disabled = true;
+    currentDownloadTaskId = null;
+    currentPredictTaskId = null;
+    hasPredicted = false;
+    document.getElementById('predictHint').textContent = '区域已选好：可以先预览，或直接下载 64 波段数据';
+    document.getElementById('predictHint').style.color = '#aaa';
+
+    // 上一轮结果先隐藏
+    const resultSection = document.getElementById('resultSection');
+    if (resultSection) resultSection.classList.add('collapsible-hidden');
+    document.getElementById('saveResultBtn').disabled = true;
+
+    map.fitBounds(currentLayer.getBounds(), { padding: [80, 80] });
+    onROIReady();
 }
 
 function expandSection(name) {
@@ -460,6 +455,7 @@ function _doClearDrawing() {
     document.getElementById('opacitySection').classList.add('collapsible-hidden');
     document.getElementById('overlayList').innerHTML = '<div class="layer-item-empty">暂无图层</div>';
     if (drawHandler) { drawHandler.disable(); drawHandler = null; }
+    resetWorkflowState();
 }
 
 // ==================== ROI 信息 ====================
@@ -669,7 +665,7 @@ async function previewImagery() {
     const year = parseInt(document.getElementById('yearSelect').value);
 
     document.getElementById('tasksSection').classList.remove('collapsible-hidden');
-    expandSection('tasks');
+    expandSection('actions');
     setStatus('working', '提交预览任务...');
 
     try {
@@ -717,8 +713,9 @@ async function fetchEmbedding() {
     if (predictionHeatmapLayer) { map.removeLayer(predictionHeatmapLayer); predictionHeatmapLayer = null; }
     if (predictionBinaryLayer) { map.removeLayer(predictionBinaryLayer); predictionBinaryLayer = null; }
 
-    // 显示任务面板
-    expandSection('tasks');
+    // 显示任务进度
+    document.getElementById('tasksSection').classList.remove('collapsible-hidden');
+    expandSection('actions');
     setStatus('working', '提交下载任务...');
 
     try {
@@ -759,6 +756,9 @@ async function runPrediction() {
     }
 
     setStatus('working', '提交预测任务...');
+    document.getElementById('predictBtn').classList.remove('cta-attention');
+    document.getElementById('tasksSection').classList.remove('collapsible-hidden');
+    expandSection('actions');
 
     try {
         const response = await fetch(`${API_BASE}/api/tasks/predict`, {
@@ -854,9 +854,10 @@ function onTaskCompleted(task) {
             displayEmbeddingResult(task.result);
         }
         document.getElementById('predictBtn').disabled = false;
-        document.getElementById('predictHint').textContent = '影像已下载，可开始预测';
+        document.getElementById('predictHint').textContent = '影像已下载，现在点击③开始预测';
         document.getElementById('predictHint').style.color = '#2e7d32';
         setStatus('success', '下载完成');
+        workflowOnDownloadDone();
     } else if (task.task_type === 'predict') {
         if (task.result) {
             hasPredicted = true;
@@ -866,6 +867,7 @@ function onTaskCompleted(task) {
             displayPredictionResult(task.result);
             document.getElementById('saveResultBtn').disabled = false;
             setStatus('success', '预测完成');
+            workflowOnPredictDone();
         }
     }
 }
@@ -1356,6 +1358,7 @@ async function savePrediction() {
             loadStoredList();
             document.getElementById('storedSection').classList.remove('collapsible-hidden');
             expandSection('stored');
+            workflowOnSaved();
         } else {
             throw new Error(result.detail || '存储失败');
         }
@@ -1371,6 +1374,9 @@ async function loadStoredList() {
         const response = await fetch(`${API_BASE}/api/storage`);
         if (!response.ok) return;
         const data = await response.json();
+
+        const countEl = document.getElementById('historyCount');
+        if (countEl) countEl.textContent = (data.predictions || []).length;
 
         const container = document.getElementById('storedList');
         if (!data.predictions || data.predictions.length === 0) {
@@ -1496,6 +1502,158 @@ async function deleteStoredPrediction(predId) {
     }
 }
 
+// ==================== 引导式工作流 ====================
+const workflowState = {
+    currentStep: 1,
+    roiDone: false,
+    downloadDone: false,
+    predictDone: false,
+    saved: false,
+};
+
+function _getStepCard(n) {
+    return document.querySelector(`.step-card[data-step="${n}"]`);
+}
+
+function _setStepState(id, text, cls) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = text;
+    el.classList.remove('done', 'active');
+    if (cls) el.classList.add(cls);
+}
+
+function updateStepper() {
+    document.querySelectorAll('#workflowStepper .stepper-item').forEach(item => {
+        const step = parseInt(item.dataset.step, 10);
+        let done;
+        if (step === 1) done = workflowState.roiDone;
+        else if (step === 2) done = workflowState.downloadDone || workflowState.predictDone;
+        else if (step === 3) done = workflowState.predictDone;
+        else done = workflowState.saved;
+        // 当前所在的步骤优先显示为"进行中"，不显示完成勾
+        const active = step === workflowState.currentStep;
+        if (active) done = false;
+        item.classList.toggle('done', done);
+        item.classList.toggle('active', active);
+        const dot = item.querySelector('.stepper-dot');
+        if (dot) dot.textContent = done ? '✓' : String(step);
+    });
+}
+
+function setWorkflowStep(step) {
+    const resultSection = document.getElementById('resultSection');
+    if (step === 4 && resultSection.classList.contains('collapsible-hidden')) {
+        showToast('info', '完成第 3 步预测后就能查看结果了');
+        return;
+    }
+    workflowState.currentStep = step;
+    [1, 2, 3, 4].forEach(n => {
+        const card = _getStepCard(n);
+        if (!card) return;
+        if (n === step) {
+            card.classList.remove('collapsed');
+            if (n === 4) card.classList.remove('collapsible-hidden');
+        } else {
+            card.classList.add('collapsed');
+        }
+    });
+    updateStepper();
+    const target = _getStepCard(step);
+    if (target) target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+// ROI 选定后: 标记完成并自动进入第 2 步
+function onROIReady() {
+    workflowState.roiDone = true;
+    workflowState.downloadDone = false;
+    workflowState.predictDone = false;
+    workflowState.saved = false;
+    document.getElementById('roiNextBtn').disabled = false;
+    _setStepState('stateRoi', '已选好', 'done');
+    _setStepState('statePredict', '等待开始', '');
+    _setStepState('stateResult', '待预测', '');
+    setWorkflowStep(2);
+}
+
+// 64 波段数据下载完成: 提示并强调预测按钮
+function workflowOnDownloadDone() {
+    workflowState.downloadDone = true;
+    _setStepState('statePredict', '数据已就绪', 'done');
+    const btn = document.getElementById('predictBtn');
+    if (btn && !btn.disabled) btn.classList.add('cta-attention');
+}
+
+// 预测完成: 自动进入第 4 步查看结果
+function workflowOnPredictDone() {
+    workflowState.predictDone = true;
+    workflowState.saved = false;
+    _setStepState('statePredict', '预测完成', 'done');
+    _setStepState('stateResult', '可调整 / 保存', 'active');
+    const btn = document.getElementById('predictBtn');
+    if (btn) btn.classList.remove('cta-attention');
+    setWorkflowStep(4);
+}
+
+// 保存到历史记录后
+function workflowOnSaved() {
+    workflowState.saved = true;
+    _setStepState('stateResult', '已保存', 'done');
+    updateStepper();
+}
+
+// 清除区域时重置整个流程
+function resetWorkflowState() {
+    workflowState.roiDone = false;
+    workflowState.downloadDone = false;
+    workflowState.predictDone = false;
+    workflowState.saved = false;
+    document.getElementById('roiNextBtn').disabled = true;
+    _setStepState('stateRoi', '待选择', '');
+    _setStepState('statePredict', '未开始', '');
+    _setStepState('stateResult', '待预测', '');
+    const btn = document.getElementById('predictBtn');
+    if (btn) btn.classList.remove('cta-attention');
+    setWorkflowStep(1);
+}
+
+function initWorkflow() {
+    // 步骤条点击跳转
+    document.querySelectorAll('#workflowStepper .stepper-item').forEach(item => {
+        item.addEventListener('click', () => {
+            setWorkflowStep(parseInt(item.dataset.step, 10));
+        });
+    });
+
+    // 步骤底部的"下一步"按钮
+    document.getElementById('roiNextBtn').addEventListener('click', () => setWorkflowStep(2));
+    document.getElementById('paramsNextBtn').addEventListener('click', () => setWorkflowStep(3));
+
+    // 一键示例区域（美国加州 Richvale 水稻区，约 0.02°×0.02°）
+    document.getElementById('demoRoiBtn').addEventListener('click', () => {
+        const w = -121.75, s = 39.48, e = -121.73, n = 39.50;
+        applyROIGeometry({
+            type: 'Polygon',
+            coordinates: [[[w, s], [e, s], [e, n], [w, n], [w, s]]],
+        });
+        showToast('success', '已加载示例区域（美国加州 Richvale 水稻区），可直接进入下一步');
+    });
+
+    // 面板页签: 制图流程 / 历史记录
+    document.querySelectorAll('#panelTabs .panel-tab').forEach(tab => {
+        tab.addEventListener('click', () => {
+            document.querySelectorAll('#panelTabs .panel-tab').forEach(t => t.classList.remove('active'));
+            tab.classList.add('active');
+            const isHistory = tab.dataset.tab === 'history';
+            document.getElementById('workflowView').style.display = isHistory ? 'none' : '';
+            document.getElementById('historyView').style.display = isHistory ? '' : 'none';
+            if (isHistory) loadStoredList();
+        });
+    });
+
+    updateStepper();
+}
+
 // ==================== 启动 ====================
 document.addEventListener('DOMContentLoaded', function() {
     initMap();
@@ -1507,6 +1665,7 @@ document.addEventListener('DOMContentLoaded', function() {
     initOpacitySlider();
     initThresholdSlider();
     initViewModeToggle();
+    initWorkflow();
 
     document.getElementById('previewBtn').addEventListener('click', previewImagery);
     document.getElementById('fetchEmbBtn').addEventListener('click', fetchEmbedding);

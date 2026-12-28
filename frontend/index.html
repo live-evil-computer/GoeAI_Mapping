@@ -10,198 +10,301 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.css" />
     <link rel="stylesheet" href="https://unpkg.com/leaflet.fullscreen@1.6.0/Control.FullScreen.css" />
 
-    <link rel="stylesheet" href="css/style.css?v=10" />
+    <link rel="stylesheet" href="css/style.css?v=12" />
 </head>
 <body>
+    <!-- ==================== SVG 图标库 ==================== -->
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+        <defs>
+            <symbol id="ic-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+            <symbol id="ic-logo" viewBox="0 0 24 24"><path d="M12 21c0-7 3-12 9-15-1 9-4 13-9 15zM12 21c-1-5-4-8-8-9 1 5 3 8 8 9z"/><path d="M9 9c1.5-.8 3.3-1.1 5-1"/></symbol>
+            <symbol id="ic-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+            <symbol id="ic-arrow" viewBox="0 0 24 24"><path d="M5 12h14m0 0-5-5m5 5-5 5"/></symbol>
+            <symbol id="ic-cpu" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></symbol>
+            <symbol id="ic-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5zM3 13l9 5 9-5M3 17l9 5 9-5"/></symbol>
+            <symbol id="ic-logout" viewBox="0 0 24 24"><path d="M10 4H5v16h5M14 8l4 4-4 4M18 12H9"/></symbol>
+            <symbol id="ic-roi" viewBox="0 0 24 24"><path d="M4 7V4h3M20 7V4h-3M4 17v3h3M20 17v3h-3M8 4h8M8 20h8M4 8v8M20 8v8"/></symbol>
+            <symbol id="ic-sliders" viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></symbol>
+            <symbol id="ic-bolt" viewBox="0 0 24 24"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></symbol>
+            <symbol id="ic-list" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+            <symbol id="ic-chart" viewBox="0 0 24 24"><path d="M4 20h16M7 16v-5M12 16V7M17 16v-8"/></symbol>
+            <symbol id="ic-archive" viewBox="0 0 24 24"><path d="M3 5h18v4H3zM5 9v10h14V9M10 13h4"/></symbol>
+            <symbol id="ic-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></symbol>
+            <symbol id="ic-opacity" viewBox="0 0 24 24"><path d="M12 3c3.5 4 6 7 6 10a6 6 0 0 1-12 0c0-3 2.5-6 6-10z"/></symbol>
+            <symbol id="ic-book" viewBox="0 0 24 24"><path d="M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2V5zM4 19a2 2 0 0 0 2 2h13v-4"/></symbol>
+            <symbol id="ic-square" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/></symbol>
+            <symbol id="ic-polygon" viewBox="0 0 24 24"><path d="m12 3 8 6-3 10H7L4 9l8-6z"/></symbol>
+            <symbol id="ic-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+            <symbol id="ic-upload" viewBox="0 0 24 24"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 20h16"/></symbol>
+            <symbol id="ic-eye" viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+            <symbol id="ic-download" viewBox="0 0 24 24"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14"/></symbol>
+            <symbol id="ic-play" viewBox="0 0 24 24"><path d="M7 5v14l12-7L7 5z"/></symbol>
+            <symbol id="ic-leaf" viewBox="0 0 24 24"><path d="M5 19c0-8 5-13 14-14-1 9-6 14-14 14zM5 19c3-4 7-7 11-9"/></symbol>
+            <symbol id="ic-save" viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5V4zM8 4v5h7V4M8 20v-6h8v6"/></symbol>
+            <symbol id="ic-thermo" viewBox="0 0 24 24"><path d="M10 14V5a2 2 0 1 1 4 0v9a4 4 0 1 1-4 0z"/></symbol>
+            <symbol id="ic-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="7" ry="3"/><path d="M5 5v14c0 1.7 3.1 3 7 3s7-1.3 7-3V5M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/></symbol>
+            <symbol id="ic-palette" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18c1.5 0 2-1 2-2 0-1.5 1-2 2-2h2a3 3 0 0 0 3-3 9 9 0 0 0-9-11z"/><circle cx="7.5" cy="11" r="1"/><circle cx="11" cy="7.5" r="1"/><circle cx="15.5" cy="9.5" r="1"/></symbol>
+            <symbol id="ic-package" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3zM4 7.5l8 4.5 8-4.5M12 12v9"/></symbol>
+            <symbol id="ic-sparkles" viewBox="0 0 24 24"><path d="m12 3 1.8 4.6L18 9.4l-4.2 1.8L12 16l-1.8-4.8L6 9.4l4.2-1.8L12 3zM19 15l.9 2.3L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.7L19 15zM5 16l.7 1.8L7.5 18.5l-1.8.7L5 21l-.7-1.8L2.5 18.5l1.8-.7L5 16z"/></symbol>
+            <symbol id="ic-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5M12 7v5l3.5 2"/></symbol>
+            <symbol id="ic-check" viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></symbol>
+        </defs>
+    </svg>
+
     <!-- ==================== 全屏地图 ==================== -->
     <div id="map"></div>
 
-    <!-- ==================== 顶部导航栏 (GEE 风格) ==================== -->
+    <!-- ==================== 顶部导航栏 ==================== -->
     <header class="top-bar">
         <div class="top-bar-left">
             <button id="leftPanelToggle" class="icon-btn" title="切换左侧面板">
-                <span>☰</span>
+                <svg class="svg-icon"><use href="#ic-menu"/></svg>
             </button>
-            <span class="logo-icon">🌾</span>
+            <span class="logo-icon"><svg class="svg-icon"><use href="#ic-logo"/></svg></span>
             <div class="title-block">
                 <h1>GeoAI Rice Mapping</h1>
-                <p>wo chovey nb</p>
+                <p>Satellite Embedding · 水稻遥感智能制图</p>
             </div>
         </div>
 
         <div class="search-box">
-            <span class="search-icon">🔍</span>
-            <input type="text" id="geoSearchInput" placeholder="搜索地点，例如：Sacramento Valley, Colusa..." />
-            <button id="geoSearchBtn" title="搜索">→</button>
+            <span class="search-icon"><svg class="svg-icon"><use href="#ic-search"/></svg></span>
+            <input type="text" id="geoSearchInput" placeholder="搜索地点，例如：加州 Richvale / Sacramento Valley..." />
+            <button id="geoSearchBtn" title="搜索"><svg class="svg-icon"><use href="#ic-arrow"/></svg></button>
         </div>
 
         <div class="top-bar-right">
-            <a href="/training" class="nav-tab">训练模式</a>
+            <a href="/training" class="nav-tab"><svg class="svg-icon"><use href="#ic-cpu"/></svg>训练模式</a>
             <span id="currentUser" class="user-badge" style="display:none;"></span>
-            <button id="logoutBtn" class="icon-btn" title="退出登录" style="display:none;">退出</button>
+            <button id="logoutBtn" class="icon-btn" title="退出登录" style="display:none;"><svg class="svg-icon"><use href="#ic-logout"/></svg>退出</button>
             <button id="rightPanelToggle" class="icon-btn" title="切换图层面板">
-                <span>Layers</span>
+                <svg class="svg-icon"><use href="#ic-layers"/></svg>图层
             </button>
             <span id="statusIndicator" class="status-badge status-ready">● 就绪</span>
         </div>
     </header>
 
-    <!-- ==================== 左侧面板 (操作区, GEE 风格) ==================== -->
+    <!-- ==================== 左侧面板: 引导式制图流程 ==================== -->
     <aside class="left-panel" id="leftPanel">
-        <!-- ROI 绘制 -->
-        <div class="panel-section" data-section="roi">
-            <div class="section-header">
-                <span class="section-icon">📐</span>
-                <span class="section-title">ROI 绘制</span>
-                <span class="section-toggle">▼</span>
-            </div>
-            <div class="section-body">
-                <div class="tool-row">
-                    <button id="drawRectangle" class="tool-btn">
-                        <span class="tool-icon">▭</span>
-                        <span>矩形</span>
-                    </button>
-                    <button id="drawPolygon" class="tool-btn">
-                        <span class="tool-icon">⬠</span>
-                        <span>多边形</span>
-                    </button>
-                    <button id="clearDrawing" class="tool-btn tool-btn-danger">
-                        <span class="tool-icon">✕</span>
-                        <span>清除</span>
-                    </button>
-                </div>
-                <div class="tool-separator"><span>或</span></div>
-                <button id="uploadGeoJSONBtn" class="tool-btn tool-btn-upload" style="width:100%;padding:7px;">
-                    <span class="tool-icon">📂</span>
-                    <span>上传 GeoJSON</span>
+        <div class="panel-head">
+            <span class="panel-head-title">
+                <svg class="svg-icon"><use href="#ic-leaf"/></svg>
+                水稻制图向导
+            </span>
+            <div class="panel-tabs" id="panelTabs">
+                <button class="panel-tab active" data-tab="workflow">制图流程</button>
+                <button class="panel-tab" data-tab="history">
+                    <svg class="svg-icon"><use href="#ic-history"/></svg>历史记录
+                    <span class="tab-count" id="historyCount">0</span>
                 </button>
-                <input type="file" id="geoJSONInput" accept=".geojson,.json" style="display:none;">
-                <div id="roiSection" class="roi-info" style="display:none;">
-                    <div class="info-grid" id="roiInfo"></div>
-                </div>
             </div>
         </div>
 
-        <!-- 参数设置 -->
-        <div class="panel-section" data-section="params">
-            <div class="section-header">
-                <span class="section-icon">⚙️</span>
-                <span class="section-title">参数设置</span>
-                <span class="section-toggle">▼</span>
+        <!-- ========== 流程视图 ========== -->
+        <div id="workflowView">
+            <!-- 步骤进度条 -->
+            <ol class="stepper" id="workflowStepper">
+                <li class="stepper-item active" data-step="1">
+                    <span class="stepper-dot">1</span>
+                    <span class="stepper-label">选区域</span>
+                </li>
+                <li class="stepper-item" data-step="2">
+                    <span class="stepper-dot">2</span>
+                    <span class="stepper-label">设参数</span>
+                </li>
+                <li class="stepper-item" data-step="3">
+                    <span class="stepper-dot">3</span>
+                    <span class="stepper-label">跑预测</span>
+                </li>
+                <li class="stepper-item" data-step="4">
+                    <span class="stepper-dot">4</span>
+                    <span class="stepper-label">看结果</span>
+                </li>
+            </ol>
+
+            <!-- 第 1 步: 选择区域 -->
+            <div class="panel-section step-card" data-section="roi" data-step="1">
+                <div class="section-header">
+                    <span class="step-badge">1</span>
+                    <span class="section-title">选择分析区域</span>
+                    <span class="step-state" id="stateRoi">待选择</span>
+                    <span class="section-toggle">▼</span>
+                </div>
+                <div class="section-body">
+                    <p class="step-desc">在地图上框选一块水稻种植区（建议 0.02° 见方，约 2 公里），也可以上传已有的 GeoJSON。没有现成数据？点下面的按钮直接体验。</p>
+                    <button id="demoRoiBtn" class="demo-btn">
+                        <svg class="svg-icon"><use href="#ic-sparkles"/></svg>
+                        一键试用示例区域（美国加州 Richvale 水稻区）
+                    </button>
+                    <div class="tool-separator"><span>或者自己画 / 上传</span></div>
+                    <div class="tool-row">
+                        <button id="drawRectangle" class="tool-btn">
+                            <span class="tool-icon"><svg class="svg-icon"><use href="#ic-square"/></svg></span>
+                            <span>矩形</span>
+                        </button>
+                        <button id="drawPolygon" class="tool-btn">
+                            <span class="tool-icon"><svg class="svg-icon"><use href="#ic-polygon"/></svg></span>
+                            <span>多边形</span>
+                        </button>
+                        <button id="clearDrawing" class="tool-btn tool-btn-danger">
+                            <span class="tool-icon"><svg class="svg-icon"><use href="#ic-x"/></svg></span>
+                            <span>清除</span>
+                        </button>
+                    </div>
+                    <button id="uploadGeoJSONBtn" class="tool-btn tool-btn-upload" style="width:100%;padding:8px;">
+                        <span class="tool-icon"><svg class="svg-icon"><use href="#ic-upload"/></svg></span>
+                        <span>上传 GeoJSON</span>
+                    </button>
+                    <input type="file" id="geoJSONInput" accept=".geojson,.json" style="display:none;">
+                    <div id="roiSection" class="roi-info" style="display:none;">
+                        <div class="info-grid" id="roiInfo"></div>
+                    </div>
+                    <button id="roiNextBtn" class="btn-primary step-next-btn" disabled>
+                        下一步：配置参数
+                        <svg class="svg-icon"><use href="#ic-arrow"/></svg>
+                    </button>
+                </div>
             </div>
-            <div class="section-body">
-                <div class="form-group">
-                    <label>模型架构</label>
-                    <select id="archSelect" class="form-select" onchange="onArchChange()">
-                        <option value="">加载中...</option>
-                    </select>
+
+            <!-- 第 2 步: 配置参数 -->
+            <div class="panel-section step-card collapsed" data-section="params" data-step="2">
+                <div class="section-header">
+                    <span class="step-badge">2</span>
+                    <span class="section-title">配置模型与年份</span>
+                    <span class="step-state" id="stateParams">默认即可</span>
+                    <span class="section-toggle">▼</span>
                 </div>
-                <div class="form-group">
-                    <label>模型权重</label>
-                    <select id="weightSelect" class="form-select" onchange="onWeightChange()">
-                        <option value="">加载中...</option>
-                    </select>
-                    <p id="modelHint" class="hint-text" style="margin-top:2px;font-size:11px;color:#888;">选择架构和权重后自动切换</p>
-                </div>
-                <div class="form-group">
-                    <label>数据年份</label>
-                    <select id="yearSelect" class="form-select">
+                <div class="section-body">
+                    <p class="step-desc">一般用默认值就行：默认权重是当前效果最好的模型，年份对应要分析的种植季。</p>
+                    <div class="form-group">
+                        <label>模型架构</label>
+                        <select id="archSelect" class="form-select" onchange="onArchChange()">
+                            <option value="">加载中...</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>模型权重</label>
+                        <select id="weightSelect" class="form-select" onchange="onWeightChange()">
+                            <option value="">加载中...</option>
+                        </select>
+                        <p id="modelHint" class="hint-text" style="text-align:left;margin-top:4px;">选择架构和权重后自动切换</p>
+                    </div>
+                    <div class="form-group">
+                        <label>数据年份</label>
+                        <select id="yearSelect" class="form-select">
                             <option value="2025" selected>2025</option>
                             <option value="2024">2024</option>
-                        <option value="2023">2023</option>
-                        <option value="2022">2022</option>
-                        <option value="2021">2021</option>
-                        <option value="2020">2020</option>
-                        <option value="2019">2019</option>
-                        <option value="2018">2018</option>
-                    </select>
-                </div>
-                <div class="form-group">
-                    <label>概率阈值: <span id="thresholdValue" class="value-tag">0.50</span> <span id="thresholdSpinner" style="display:none;font-size:12px;">⏳</span></label>
-                    <input type="range" id="thresholdSlider" min="0.1" max="0.9" step="0.05" value="0.5" class="form-slider" />
-                    <div class="slider-labels">
-                        <span>低</span><span>高</span>
+                            <option value="2023">2023</option>
+                            <option value="2022">2022</option>
+                            <option value="2021">2021</option>
+                            <option value="2020">2020</option>
+                            <option value="2019">2019</option>
+                            <option value="2018">2018</option>
+                        </select>
                     </div>
-                    <p id="thresholdHint" class="hint-text" style="margin-top:4px;font-size:11px;color:#888;">预测后拖动阈值可重新分类</p>
+                    <button id="paramsNextBtn" class="btn-primary step-next-btn">
+                        下一步：下载数据并预测
+                        <svg class="svg-icon"><use href="#ic-arrow"/></svg>
+                    </button>
+                </div>
+            </div>
+
+            <!-- 第 3 步: 下载并预测 -->
+            <div class="panel-section step-card collapsed" data-section="actions" data-step="3">
+                <div class="section-header">
+                    <span class="step-badge">3</span>
+                    <span class="section-title">下载数据并预测</span>
+                    <span class="step-state" id="statePredict">未开始</span>
+                    <span class="section-toggle">▼</span>
+                </div>
+                <div class="section-body">
+                    <p class="step-desc">按顺序点下面的按钮。下载稍慢，但同一区域会缓存在本地，再次分析会快很多。</p>
+                    <div class="action-flow">
+                        <div class="action-item">
+                            <span class="action-tag">可选</span>
+                            <button id="previewBtn" class="btn-tertiary" disabled>
+                                <svg class="svg-icon"><use href="#ic-eye"/></svg> ① 预览影像（先看看卫星底图）
+                            </button>
+                            <p class="action-desc">快速查看 3 波段卫星合成图，不参与预测。</p>
+                        </div>
+                        <div class="action-item">
+                            <span class="action-tag action-tag-required">必需</span>
+                            <button id="fetchEmbBtn" class="btn-secondary" disabled>
+                                <svg class="svg-icon"><use href="#ic-download"/></svg> ② 下载 64 波段数据
+                            </button>
+                            <p class="action-desc">下载 Satellite Embedding 数据，首次每个区块约 1 分钟。</p>
+                        </div>
+                        <div class="action-item">
+                            <span class="action-tag action-tag-required">必需</span>
+                            <button id="predictBtn" class="btn-primary" disabled>
+                                <svg class="svg-icon"><use href="#ic-play"/></svg> ③ 开始预测（生成水稻分布）
+                            </button>
+                            <p class="action-desc">用 UNet 模型逐区块推理，CPU 上稍等片刻即可出图。</p>
+                        </div>
+                    </div>
+                    <p id="predictHint" class="hint-text">请先在上一步选择区域</p>
+                    <div id="tasksSection" class="step-subblock collapsible-hidden">
+                        <div class="subblock-title">任务进度</div>
+                        <div id="taskList" class="task-list">
+                            <div class="task-empty">暂无任务</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 第 4 步: 查看结果 -->
+            <div class="panel-section step-card collapsible-hidden" data-section="result" id="resultSection" data-step="4">
+                <div class="section-header">
+                    <span class="step-badge">4</span>
+                    <span class="section-title">查看、调整并保存结果</span>
+                    <span class="step-state" id="stateResult">待预测</span>
+                    <span class="section-toggle">▼</span>
+                </div>
+                <div class="section-body">
+                    <p class="step-desc">结果已叠加在地图上。拖动“概率阈值”可以实时重新划分水稻/非水稻，满意后保存到历史记录。</p>
+                    <div class="view-mode-row" style="display:flex;gap:6px;margin-bottom:8px;">
+                        <button id="viewHeatmapBtn" class="tool-btn tool-btn-sm active" style="flex:1;"><svg class="svg-icon"><use href="#ic-thermo"/></svg> 概率热力图</button>
+                        <button id="viewBinaryBtn" class="tool-btn tool-btn-sm" style="flex:1;"><svg class="svg-icon"><use href="#ic-leaf"/></svg> 阈值分类</button>
+                    </div>
+                    <div id="resultContent" class="result-grid"></div>
+                    <div class="threshold-block">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label>概率阈值: <span id="thresholdValue" class="value-tag">0.50</span>
+                                <span id="thresholdSpinner" style="display:none;font-size:11px;color:#22d3ee;">更新中…</span>
+                            </label>
+                            <input type="range" id="thresholdSlider" min="0.1" max="0.9" step="0.05" value="0.5" class="form-slider" />
+                            <div class="slider-labels">
+                                <span>宽松（更多判为水稻）</span><span>严格</span>
+                            </div>
+                            <p id="thresholdHint" class="hint-text" style="text-align:left;margin-top:4px;">拖动阈值可实时重新分类</p>
+                        </div>
+                    </div>
+                    <button id="saveResultBtn" class="btn-save" disabled style="width:100%;margin-top:10px;">
+                        <svg class="svg-icon"><use href="#ic-save"/></svg> 保存到历史记录
+                    </button>
                 </div>
             </div>
         </div>
 
-        <!-- 操作 -->
-        <div class="panel-section" data-section="actions">
-            <div class="section-header">
-                <span class="section-icon">🚀</span>
-                <span class="section-title">操作</span>
-                <span class="section-toggle">▼</span>
-            </div>
-            <div class="section-body">
-                <button id="previewBtn" class="btn-tertiary" disabled>
-                    <span>👁️</span> 预览影像
-                </button>
-                <button id="fetchEmbBtn" class="btn-secondary" disabled>
-                    <span>🛰️</span> 下载影像
-                </button>
-                <button id="predictBtn" class="btn-primary" disabled>
-                    <span>🚀</span> 开始预测
-                </button>
-                <p id="predictHint" class="hint-text">请先绘制 ROI 区域</p>
-            </div>
-        </div>
-
-        <!-- 任务列表 -->
-        <div class="panel-section" data-section="tasks" id="tasksSection">
-            <div class="section-header">
-                <span class="section-icon">📋</span>
-                <span class="section-title">任务列表</span>
-                <span class="section-toggle">▼</span>
-            </div>
-            <div class="section-body">
-                <div id="taskList" class="task-list">
-                    <div class="task-empty">暂无任务</div>
-                </div>
-            </div>
-        </div>
-
-        <!-- 预测结果 -->
-        <div class="panel-section collapsible-hidden" data-section="result" id="resultSection">
-            <div class="section-header">
-                <span class="section-icon">📊</span>
-                <span class="section-title">预测结果</span>
-                <span class="section-toggle">▼</span>
-            </div>
-            <div class="section-body">
-                <div class="view-mode-row" style="display:flex;gap:6px;margin-bottom:8px;">
-                    <button id="viewHeatmapBtn" class="tool-btn tool-btn-sm active" style="flex:1;">🌡️ 概率热力图</button>
-                    <button id="viewBinaryBtn" class="tool-btn tool-btn-sm" style="flex:1;">🌾 阈值分类</button>
-                </div>
-                <div id="resultContent" class="result-grid"></div>
-                <button id="saveResultBtn" class="btn-save" disabled style="margin-top:8px;width:100%;">
-                    <span>💾</span> 存储结果
-                </button>
-            </div>
-        </div>
-
-        <!-- 已存储结果 -->
-        <div class="panel-section collapsible-hidden" data-section="stored" id="storedSection">
-            <div class="section-header">
-                <span class="section-icon">🗄️</span>
-                <span class="section-title">已存储结果</span>
-                <span class="section-toggle">▼</span>
-            </div>
-            <div class="section-body">
-                <div id="storedList" class="stored-list">
-                    <div class="task-empty">暂无存储</div>
+        <!-- ========== 历史记录视图 ========== -->
+        <div id="historyView" style="display:none;">
+            <p class="step-desc" style="padding:12px 14px 0;">这里保存你已经生成的水稻分类结果，点击可在地图上回看，也可以下载 GeoTIFF。</p>
+            <div class="panel-section" data-section="stored" id="storedSection">
+                <div class="section-body">
+                    <div id="storedList" class="stored-list">
+                        <div class="task-empty">暂无存储</div>
+                    </div>
                 </div>
             </div>
         </div>
     </aside>
 
-    <!-- ==================== 右侧面板 (图层管理, GEE 风格) ==================== -->
+    <!-- ==================== 右侧面板 (图层管理) ==================== -->
     <aside class="right-panel" id="rightPanel">
         <!-- 底图 -->
         <div class="panel-section" data-section="basemap">
             <div class="section-header">
-                <span class="section-icon">🗺️</span>
+                <span class="section-icon"><svg class="svg-icon"><use href="#ic-globe"/></svg></span>
                 <span class="section-title">底图</span>
                 <span class="section-toggle">▼</span>
             </div>
@@ -226,7 +329,7 @@
         <!-- 叠加图层 -->
         <div class="panel-section" data-section="overlays">
             <div class="section-header">
-                <span class="section-icon">🗂️</span>
+                <span class="section-icon"><svg class="svg-icon"><use href="#ic-layers"/></svg></span>
                 <span class="section-title">叠加图层</span>
                 <span class="section-toggle">▼</span>
             </div>
@@ -240,7 +343,7 @@
         <!-- 透明度 -->
         <div class="panel-section collapsible-hidden" data-section="opacity" id="opacitySection">
             <div class="section-header">
-                <span class="section-icon">🎨</span>
+                <span class="section-icon"><svg class="svg-icon"><use href="#ic-opacity"/></svg></span>
                 <span class="section-title">透明度</span>
                 <span class="section-toggle">▼</span>
             </div>
@@ -261,7 +364,7 @@
         <!-- 图例 -->
         <div class="panel-section" data-section="legend">
             <div class="section-header">
-                <span class="section-icon">📖</span>
+                <span class="section-icon"><svg class="svg-icon"><use href="#ic-book"/></svg></span>
                 <span class="section-title">图例</span>
                 <span class="section-toggle">▼</span>
             </div>
@@ -321,6 +424,6 @@
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
     <script src="https://unpkg.com/leaflet.fullscreen@1.6.0/Control.FullScreen.js"></script>
-    <script src="js/app.js?v=11"></script>
+    <script src="js/app.js?v=14"></script>
 </body>
 </html>
