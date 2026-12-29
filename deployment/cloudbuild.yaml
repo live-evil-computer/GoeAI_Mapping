@@ -1,9 +1,11 @@
 # ==================== Google Cloud Build 配置 ====================
-# 用于自动构建并部署到Google Cloud Run
-# 触发命令: gcloud builds submit --config cloudbuild.yaml .
+# 自动构建镜像并部署到 Google Cloud Run
+# 使用前请按 deployment/DEPLOYMENT.md 在 Secret Manager 中创建：
+#   gee-service-email / gee-service-key-path / app-users / session-secret
+# 触发: gcloud builds submit --config deployment/cloudbuild.yaml .
 
 steps:
-  # 1. 构建Docker镜像
+  # 1. 构建 Docker 镜像
   - name: 'gcr.io/cloud-builders/docker'
     args:
       - 'build'
@@ -15,18 +17,14 @@ steps:
       - 'deployment/Dockerfile'
       - '.'
 
-  # 2. 推送镜像到Container Registry
+  # 2. 推送镜像
   - name: 'gcr.io/cloud-builders/docker'
     args: ['push', 'gcr.io/$PROJECT_ID/geoai-rice-mapping:$SHORT_SHA']
 
   - name: 'gcr.io/cloud-builders/docker'
     args: ['push', 'gcr.io/$PROJECT_ID/geoai-rice-mapping:latest']
 
-  # 3. 将模型权重从GCS复制到Cloud Run容器
-  #    (模型权重需预先上传到GCS: gs://your-bucket/models/unet64_round7.pth)
-  #    Cloud Run通过挂载GCS或使用启动脚本下载
-
-  # 4. 部署到Cloud Run
+  # 3. 部署到 Cloud Run
   - name: 'gcr.io/cloud-builders/gcloud'
     args:
       - 'run'
@@ -39,20 +37,11 @@ steps:
       - '--memory=4Gi'
       - '--cpu=2'
       - '--timeout=300'
-      - '--allow-unauthenticated'
-      - '--set-env-vars=MODEL_PATH=/app/backend/weights/unet64_round7.pth'
-      - '--set-secrets=SERVICE_ACCOUNT_EMAIL=gee-service-email:latest'
-      - '--set-secrets=SERVICE_ACCOUNT_KEY=gee-service-key-path:latest'
+      - '--set-env-vars=MODEL_PATH=/app/backend/weights/unet/unet64_V3_round7.pth'
+      - '--set-secrets=SERVICE_ACCOUNT_EMAIL=gee-service-email:latest,SERVICE_ACCOUNT_KEY=gee-service-key-path:latest,APP_USERS=app-users:latest,SESSION_SECRET=session-secret:latest'
 
-# 构建结果镜像
 images:
   - 'gcr.io/$PROJECT_ID/geoai-rice-mapping:$SHORT_SHA'
   - 'gcr.io/$PROJECT_ID/geoai-rice-mapping:latest'
 
-# 超时设置 (构建可能需要较长时间)
 timeout: '1200s'
-
-# 可选: GPU支持 (需要Nvidia L4)
-# 在Cloud Run部署时添加:
-# --set-env-vars=GOOGLE_CUDA_VISIBLE_DEVICES=0
-# 并使用GPU镜像: --image=gcr.io/$PROJECT_ID/geoai-rice-mapping-gpu:latest

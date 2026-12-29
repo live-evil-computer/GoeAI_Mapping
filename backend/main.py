@@ -53,10 +53,12 @@ app = FastAPI(
     redoc_url="/api/redoc",
 )
 
-# CORS配置 - 允许前端跨域访问
+# CORS配置 - 默认允许全部来源；可通过 CORS_ORIGINS 环境变量限制为具体域名(逗号分隔)
+_cors_origins_raw = os.environ.get('CORS_ORIGINS', '').strip()
+_cors_origins = [o.strip() for o in _cors_origins_raw.split(',') if o.strip()] or ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # 生产环境应限制为具体域名
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

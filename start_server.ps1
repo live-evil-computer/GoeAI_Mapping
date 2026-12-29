@@ -1,2 +1,3 @@
-cd d:\Agent_Trae\GeoAI_rice_mapping\backend
-d:\Agent_Trae\GeoAI_rice_mapping\venv\Scripts\python.exe main.py
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+Set-Location (Join-Path $Root 'backend')
+& (Join-Path $Root 'venv\Scripts\python.exe') main.py

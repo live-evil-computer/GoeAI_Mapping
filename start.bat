@@ -1,10 +1,18 @@
 @echo off
 chcp 65001 >nul
 title GeoAI Rice Mapping - Server
-cd /d "d:\Agent_Trae\GeoAI_rice_mapping\backend"
+set "ROOT=%~dp0"
+cd /d "%ROOT%backend"
 
-:: Clean up stale PID file
-if exist "..\server.pid" del /f "..\server.pid" >nul 2>&1
+if not exist "%ROOT%venv\Scripts\uvicorn.exe" (
+    echo [ERROR] 未找到虚拟环境 venv，请先在项目根目录执行：
+    echo     python -m venv venv
+    echo     venv\Scripts\pip install -r backend\requirements.txt
+    pause
+    exit /b 1
+)
+
+if exist "%ROOT%server.pid" del /f "%ROOT%server.pid" >nul 2>&1
 
 echo =============================================
 echo  GeoAI Rice Mapping - Starting server...
@@ -17,6 +25,6 @@ echo [Press Ctrl+C to stop]
 echo =============================================
 echo.
 
-call ..\venv\Scripts\uvicorn.exe main:app --host 127.0.0.1 --port 8000 --log-level warning
+call "%ROOT%venv\Scripts\uvicorn.exe" main:app --host 127.0.0.1 --port 8000 --log-level warning
 
 pause

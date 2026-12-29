@@ -1,29 +1,32 @@
 # GeoAI Rice Mapping - Backend Dependencies
+# 版本已锁定，与开发环境一致；升级前请先在测试环境验证。
+# Python 3.10+
+
 # FastAPI 后端
-fastapi
-uvicorn[standard]
-python-multipart
-pydantic
-python-dotenv
+fastapi==0.139.0
+uvicorn[standard]==0.51.0
+python-multipart==0.0.32
+pydantic==2.13.4
+python-dotenv==1.2.2
 
 # Google Earth Engine
-earthengine-api
+earthengine-api==1.7.34
 
-# 深度学习 (CPU版本，无需torchvision)
-torch
+# 深度学习 (CPU 即可，无需 torchvision)
+torch==2.5.1
 
 # 遥感数据处理
-rasterio
-numpy
+rasterio==1.4.4
+numpy==2.4.6
 
-# 模型评估指标 (训练模式使用)
-scikit-learn
+# 模型评估指标 (仅训练模式使用)
+scikit-learn>=1.4,<2
 
 # 图像处理
-Pillow
+pillow==12.3.0
 
-# HTTP请求 (GEE备用下载方案)
-requests
+# HTTP 请求 (GEE 下载 / 健康检查)
+requests==2.34.2
 
 # 进度条
-tqdm
+tqdm==4.68.4

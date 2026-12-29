@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  syntax-and-hygiene:
+    name: 语法检查与仓库安全检查
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python 语法检查
+        run: python -m compileall -q backend
+
+      - name: 前端 JS 语法检查
+        run: |
+          for f in frontend/js/*.js; do
+            node --check "$f"
+          done
+
+      - name: 敏感文件入库检查
+        run: |
+          set -e
+          BAD=$(git ls-files | grep -E '(^|/)(\.env$|SERVICE_ACCOUNT_KEY/|weights/.*\.pth$|server\.pid$)' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::检测到敏感文件被纳入版本控制:"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "敏感文件检查通过"
+
+      - name: 校验 .env.example 存在
+        run: test -f backend/.env.example

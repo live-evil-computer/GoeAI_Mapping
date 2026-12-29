@@ -1,41 +1,55 @@
-# Python
+# ==================== Python ====================
 venv/
 __pycache__/
 *.pyc
 *.pyo
-.env
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
 
-# 模型权重 (用Git LFS或单独传输)
+# ==================== 敏感配置 (严禁入库) ====================
+.env
+backend/.env
+SERVICE_ACCOUNT_KEY/
+backend/keys/
+*.pem
+*service-account*.json
+
+# ==================== 模型权重 (通过 Git LFS 或单独传输) ====================
 backend/weights/
 
-# GEE服务账户密钥 (安全敏感)
-SERVICE_ACCOUNT_KEY/
-*.json
-
-# 缓存数据
+# ==================== 缓存与数据 ====================
 cache/
 *.npy
 *.tif
 
-# 训练数据目录 (保留目录结构，忽略patch文件)
+# 训练数据目录 (保留目录结构与清单，忽略 patch 文件)
 !backend/training_data/datasets.json
 backend/training_data/*_image_patches/*.tif
 backend/training_data/*_label_patches/*.tif
 backend/training_data/*_label_pseudo/*.tif
 
-# 存储数据 (预测结果)
+# 预测结果存储
 backend/storage/
 
-# IDE
-.vscode/
-.idea/
-
-# 运行时产物
+# ==================== 运行时产物 ====================
 server.pid
 *.log
-code.zip
+*.zip
+*.tmp
+*.bak
 
-# OS
+# ==================== IDE / 工具 ====================
+.vscode/
+.idea/
+.trae-html-share-packages/
+.screenshots/
+
+# ==================== OS ====================
 Thumbs.db
 Desktop.ini
 .DS_Store
