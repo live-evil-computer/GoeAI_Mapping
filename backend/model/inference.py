@@ -1,6 +1,10 @@
 """
-推理模块 - 滑动窗口推理，支持NumPy数组输入，无需文件路径依赖
+推理模块 (APD-DL v2.2 升级版)
+- 滑动窗口推理 (256×256, stride=128 重叠平均)
+- 自动波段级 NaN/Inf 中位数清洗 (sanitize_image)
+- 同时兼容旧版双通道权重 (p 空间 sigmoid) 与 APD-DL v2.2 单通道权重 (q 空间 untilt 校准)
 """
+import math
 import os
 import numpy as np
 import torch
@@ -10,17 +14,35 @@ from .config import InferenceConfig
 from .registry import get_architecture_class, resolve_weight_path
 
 
+def _sanitize_raster(img: np.ndarray) -> np.ndarray:
+    """波段级非有限值清洗: 将 NaN/Inf 替换为该波段有限像素中位数 (全无效则填 0.0)"""
+    arr = np.asarray(img, dtype=np.float32)
+    if np.isfinite(arr).all():
+        return arr
+    out = arr.copy()
+    if out.ndim == 3:
+        for c in range(out.shape[0]):
+            band = out[c]
+            finite = np.isfinite(band)
+            if not finite.all():
+                band[~finite] = float(np.median(band[finite])) if finite.any() else 0.0
+        return out
+    finite = np.isfinite(out)
+    out[~finite] = float(np.median(out[finite])) if finite.any() else 0.0
+    return out
+
+
+def _is_v22_unet_state_dict(state_dict: dict) -> bool:
+    """检测 state_dict 是否来自 APD-DL v2.2 UNetV22 (`enc1.block.*` / `head.*`)"""
+    return any(k.startswith("enc1.block.") or k.startswith("head.") for k in state_dict.keys())
+
+
 def load_model(arch_name: str = None, weight_name: str = None, device=None):
     """
-    动态加载模型 (通过注册表 + 权重目录扫描)
-
-    Args:
-        arch_name: 架构名称 (如 'unet')，默认 InferenceConfig.DEFAULT_ARCH
-        weight_name: 权重文件名 (如 'unet64_V3_round7.pth')，默认 InferenceConfig.DEFAULT_WEIGHT
-        device: 推理设备 (cpu/cuda)
+    动态加载模型 (兼容旧版 OrderedDict 权重与 APD-DL v2.2 元数据权重)
 
     Returns:
-        model: 加载好权重的模型 (eval模式)
+        model: 加载好权重的 PyTorch 模型 (eval 模式, 附带 `model._apd_meta`)
     """
     if arch_name is None:
         arch_name = InferenceConfig.DEFAULT_ARCH
@@ -29,15 +51,12 @@ def load_model(arch_name: str = None, weight_name: str = None, device=None):
     if device is None:
         device = InferenceConfig.get_device()
 
-    # 获取架构类
     model_class = get_architecture_class(arch_name)
     if model_class is None:
-        raise ValueError(f"Unknown architecture: '{arch_name}'. Available: {get_architecture_class.__dict__.get('_registry', {}).keys()}")
+        raise ValueError(f"Unknown architecture: '{arch_name}'")
 
-    # 解析权重路径
     weight_path = resolve_weight_path(arch_name, weight_name)
     if weight_path is None:
-        # 回退到旧版 MODEL_PATH
         weight_path = InferenceConfig.MODEL_PATH
         if not os.path.exists(weight_path):
             raise FileNotFoundError(
@@ -45,30 +64,63 @@ def load_model(arch_name: str = None, weight_name: str = None, device=None):
                 f"and fallback '{weight_path}'"
             )
 
-    # 创建模型实例
-    model = model_class(
-        in_channels=InferenceConfig.IN_CHANNELS,
-        num_classes=InferenceConfig.NUM_CLASSES
-    ).to(device)
+    raw_ckpt = torch.load(weight_path, map_location=device, weights_only=False)
 
-    # 加载权重
-    state_dict = torch.load(weight_path, map_location=device)
+    if isinstance(raw_ckpt, dict) and "state_dict" in raw_ckpt:
+        state_dict = raw_ckpt["state_dict"]
+        params = dict(raw_ckpt.get("params") or {})
+        in_ch = int(params.get("in_channels", InferenceConfig.IN_CHANNELS))
+        base_ch = int(params.get("base_channels", 64))
+        out_ch = int(params.get("out_channels", params.get("num_classes", 1)))
+        cw = raw_ckpt.get("class_weights")
+        prob_space = str(raw_ckpt.get("prob_space", "q" if cw else "p"))
+        rec_thr = float(raw_ckpt.get("final_threshold", InferenceConfig.PROBABILITY_THRESHOLD))
+    else:
+        state_dict = raw_ckpt
+        in_ch = InferenceConfig.IN_CHANNELS
+        base_ch = 64
+        out_ch = InferenceConfig.NUM_CLASSES
+        cw = None
+        prob_space = "p"
+        rec_thr = InferenceConfig.PROBABILITY_THRESHOLD
+
+    if arch_name == "unet" and _is_v22_unet_state_dict(state_dict):
+        from .unet import UNetV22
+
+        if "head.weight" in state_dict:
+            out_ch = int(state_dict["head.weight"].shape[0])
+        if "enc1.block.0.weight" in state_dict:
+            base_ch = int(state_dict["enc1.block.0.weight"].shape[0])
+            in_ch = int(state_dict["enc1.block.0.weight"].shape[1])
+        model = UNetV22(in_channels=in_ch, base_channels=base_ch, out_channels=out_ch).to(device)
+    else:
+        if "decoder.last_conv.8.weight" in state_dict:
+            out_ch = int(state_dict["decoder.last_conv.8.weight"].shape[0])
+        model = model_class(in_channels=in_ch, num_classes=out_ch).to(device)
+
     model.load_state_dict(state_dict)
     model.eval()
-
+    model._apd_meta = {
+        "prob_space": prob_space,
+        "class_weights": tuple(cw) if (cw and len(cw) == 2) else None,
+        "recommended_threshold": rec_thr,
+        "out_channels": out_ch,
+        "in_channels": in_ch,
+    }
     return model
 
 
-def run_inference(model, image_array, patch_size=None, stride=None, device=None):
+def run_inference(model, image_array, patch_size=None, stride=None, device=None, prob_space=None):
     """
-    对输入影像执行滑动窗口推理
+    对输入 SE-V1 影像执行带 NaN 清洗与 q/p 空间自动校准的滑动窗口推理
 
     Args:
         model: 加载好的模型
-        image_array: numpy数组, shape=(C, H, W), float32
+        image_array: numpy数组, shape=(C, H, W), float32 (SE-V1 C=64)
         patch_size: 滑动窗口大小 (默认256)
         stride: 滑动步长 (默认128)
         device: 推理设备
+        prob_space: 可选覆盖 'q' 或 'p' (默认按权重元数据自动选择)
 
     Returns:
         prob_map: numpy数组, shape=(H, W), 值域[0,1], 水稻概率
@@ -80,10 +132,10 @@ def run_inference(model, image_array, patch_size=None, stride=None, device=None)
     if device is None:
         device = InferenceConfig.get_device()
 
+    image_array = _sanitize_raster(image_array)
     c, h, w = image_array.shape
-    orig_h, orig_w = h, w  # 记录原始尺寸，用于最终裁剪
+    orig_h, orig_w = h, w
 
-    # 处理影像小于patch_size的情况
     if h < patch_size or w < patch_size:
         pad_h = max(0, patch_size - h)
         pad_w = max(0, patch_size - w)
@@ -97,7 +149,6 @@ def run_inference(model, image_array, patch_size=None, stride=None, device=None)
     prob_map = np.zeros((h, w), dtype=np.float32)
     count_map = np.zeros((h, w), dtype=np.uint16)
 
-    # 计算滑动窗口起始位置，确保覆盖到右下边缘
     def _calc_starts(size, p_size, s):
         if size <= p_size:
             return [0]
@@ -109,6 +160,15 @@ def run_inference(model, image_array, patch_size=None, stride=None, device=None)
     row_starts = _calc_starts(h, patch_size, stride)
     col_starts = _calc_starts(w, patch_size, stride)
 
+    meta = getattr(model, "_apd_meta", {}) or {}
+    use_space = prob_space or meta.get("prob_space", "p")
+    cw = meta.get("class_weights")
+    logit_shift = 0.0
+    if use_space == "q" and cw is not None:
+        w_r, w_n = float(cw[0]), float(cw[1])
+        if w_r > 0 and w_n > 0:
+            logit_shift = math.log(max(w_r, 1e-12) / max(w_n, 1e-12))
+
     model.eval()
     with torch.inference_mode():
         for r in tqdm(row_starts, desc="Inference", leave=False):
@@ -116,35 +176,23 @@ def run_inference(model, image_array, patch_size=None, stride=None, device=None)
                 img_patch = image_array[:, r:r + patch_size, col:col + patch_size]
                 tensor = torch.from_numpy(img_patch).unsqueeze(0).to(device)
 
-                # 模型用 BCEWithLogitsLoss 训练，输出 logit，需用 sigmoid 转概率
-                pred = torch.sigmoid(model(tensor)[:, 1, :, :])
+                out = model(tensor)
+                z = out[:, 0, :, :] if out.shape[1] == 1 else out[:, 1, :, :]
+                pred = torch.sigmoid(z.float() - logit_shift)
                 pred_np = pred.cpu().numpy().squeeze()
 
                 prob_map[r:r + patch_size, col:col + patch_size] += pred_np
                 count_map[r:r + patch_size, col:col + patch_size] += 1
 
-    # 处理重叠区域: 取平均
     count_map[count_map == 0] = 1
     prob_map = prob_map / count_map
-
-    # 裁剪到原始尺寸 (去除padding，保证与输入影像和边界精确对齐)
     prob_map = prob_map[:orig_h, :orig_w]
 
     return prob_map
 
 
 def run_inference_from_file(model, tif_path, output_path=None):
-    """
-    从GeoTIFF文件读取影像并执行推理 (兼容原始接口)
-
-    Args:
-        model: 加载好的模型
-        tif_path: 输入GeoTIFF文件路径
-        output_path: 输出概率图保存路径 (可选)
-
-    Returns:
-        prob_map: numpy数组, shape=(H, W), 水稻概率
-    """
+    """从 GeoTIFF 文件读取影像并执行推理"""
     import rasterio
 
     with rasterio.open(tif_path) as src:

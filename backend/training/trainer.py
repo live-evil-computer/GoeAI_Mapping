@@ -1,460 +1,900 @@
-"""
-AP-UDL 多轮自训练引擎
+"""APD-DL v2.2 Closed-Loop Self-Training Engine (TemporalAccumulator, RoundTrainer, IterativeEngine) for SE-V1."""
 
-完全对齐 py_code.txt 的训练流程:
-  - Round 1: TriMask 原始伪标签训练 (class=2 不计 loss)
-  - LabelRefiner: 逐轮更新伪标签
-  - Round 2+: 更新后的伪标签训练
+from __future__ import annotations
 
-支持两种模式:
-  - scratch: 从头训练 (每次创建新模型)
-  - finetune: 加载已有模型权重继续微调
-"""
-import os
 import gc
-import json
-import time
 import logging
+import os
+import shutil
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
 import numpy as np
-import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader
-from typing import Dict, List, Optional, Tuple, Callable
-from tqdm import tqdm
 
-logger = logging.getLogger(__name__)
-
-
-# ==================== 模型定义 (与 py_code.txt 一致) ====================
-
-class DoubleConv(nn.Module):
-    def __init__(self, in_channels, out_channels):
-        super().__init__()
-        self.double_conv = nn.Sequential(
-            nn.Conv2d(in_channels, out_channels, 3, padding=1),
-            nn.BatchNorm2d(out_channels),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(out_channels, out_channels, 3, padding=1),
-            nn.BatchNorm2d(out_channels),
-            nn.ReLU(inplace=True),
-        )
-    def forward(self, x): return self.double_conv(x)
+from training import __version__
+from training.checkpoint import CheckpointManager
+from training.config import load_config, make_run_dir
+from training.dataset import PatchStore, make_split, save_split
+from training.evaluator import Evaluator
+from training.label_refiner import PGPLRRefiner, diff_stats
+from training.losses import compute_class_weights
+from training.utils import close_logger, load_json, resolve_device, save_json, set_seed, setup_logger, sync_directory
 
 
-class UNetTrain(nn.Module):
-    """训练用 UNet (与 py_code.txt 架构完全一致)"""
-    def __init__(self, in_channels=64, num_classes=2):
-        super().__init__()
-        self.enc1 = DoubleConv(in_channels, 64)
-        self.enc2 = DoubleConv(64, 128)
-        self.enc3 = DoubleConv(128, 256)
-        self.enc4 = DoubleConv(256, 512)
-        self.pool = nn.MaxPool2d(2)
-        self.bottleneck = DoubleConv(512, 1024)
-        self.up4 = nn.ConvTranspose2d(1024, 512, 2, stride=2)
-        self.dec4 = DoubleConv(1024, 512)
-        self.up3 = nn.ConvTranspose2d(512, 256, 2, stride=2)
-        self.dec3 = DoubleConv(512, 256)
-        self.up2 = nn.ConvTranspose2d(256, 128, 2, stride=2)
-        self.dec2 = DoubleConv(256, 128)
-        self.up1 = nn.ConvTranspose2d(128, 64, 2, stride=2)
-        self.dec1 = DoubleConv(128, 64)
-        self.out_conv = nn.Conv2d(64, num_classes, 1)
-
-    def forward(self, x):
-        e1 = self.enc1(x)
-        e2 = self.enc2(self.pool(e1))
-        e3 = self.enc3(self.pool(e2))
-        e4 = self.enc4(self.pool(e3))
-        b = self.bottleneck(self.pool(e4))
-        d4 = self.dec4(torch.cat([self.up4(b), e4], dim=1))
-        d3 = self.dec3(torch.cat([self.up3(d4), e3], dim=1))
-        d2 = self.dec2(torch.cat([self.up2(d3), e2], dim=1))
-        d1 = self.dec1(torch.cat([self.up1(d2), e1], dim=1))
-        return self.out_conv(d1)
+class TrainingCancelledError(RuntimeError):
+    """Raised when a user cancels an active training task via TaskManager."""
 
 
-# ==================== 训练器 ====================
+class TemporalAccumulator:
+    """Memory-efficient online Welford mean/std accumulator for last-K epoch predictions."""
 
-class Trainer:
-    """单轮训练器
+    def __init__(self) -> None:
+        self.count = 0
+        self.sum_logits: Dict[str, np.ndarray] = {}
+        self.sum_raw: Dict[str, np.ndarray] = {}
+        self.q_mean: Dict[str, np.ndarray] = {}
+        self.q_m2: Dict[str, np.ndarray] = {}
 
-    Args:
-        model: PyTorch 模型
-        train_loader: 训练 DataLoader
-        val_loader: 验证 DataLoader
-        lr: 学习率
-        device: 计算设备
-    """
+    def update(
+        self,
+        logits: Dict[str, np.ndarray],
+        raw_probs: Dict[str, np.ndarray],
+        q_probs: Dict[str, np.ndarray],
+    ) -> None:
+        self.count += 1
+        n = float(self.count)
+        for k in q_probs:
+            z = np.asarray(logits[k], dtype=np.float32)
+            pr = np.asarray(raw_probs[k], dtype=np.float32)
+            q = np.asarray(q_probs[k], dtype=np.float32)
+            if self.count == 1:
+                self.sum_logits[k] = z.copy()
+                self.sum_raw[k] = pr.copy()
+                self.q_mean[k] = q.copy()
+                self.q_m2[k] = np.zeros_like(q, dtype=np.float32)
+            else:
+                self.sum_logits[k] += z
+                self.sum_raw[k] += pr
+                delta = q - self.q_mean[k]
+                self.q_mean[k] += delta / n
+                delta2 = q - self.q_mean[k]
+                self.q_m2[k] += delta * delta2
+
+    def finalize(self) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+        if self.count == 0:
+            return {}, {}, {}, {}
+        n = float(self.count)
+        mean_logits = {k: (v / n).astype(np.float32) for k, v in self.sum_logits.items()}
+        mean_raw = {k: (v / n).astype(np.float32) for k, v in self.sum_raw.items()}
+        mean_q = {k: v.astype(np.float32) for k, v in self.q_mean.items()}
+        if self.count > 1:
+            std_q = {k: np.sqrt(np.maximum(v / (n - 1.0), 0.0)).astype(np.float32) for k, v in self.q_m2.items()}
+        else:
+            std_q = {k: np.zeros_like(v, dtype=np.float32) for k, v in self.q_mean.items()}
+        return mean_logits, mean_raw, mean_q, std_q
+
+
+class RoundTrainer:
+    """Handles per-round epoch loop, callbacks, epoch checkpointing, and optional GT-free early stopping."""
+
     def __init__(
-        self, model: nn.Module,
-        train_loader: DataLoader,
-        val_loader: DataLoader,
-        lr: float = 1e-4,
-        device: torch.device = None,
-    ):
-        self.model = model
-        self.train_loader = train_loader
-        self.val_loader = val_loader
-        self.optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-        self.criterion = nn.BCEWithLogitsLoss(reduction='none')
-        self.device = device or torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        self.model.to(self.device)
+        self,
+        store: PatchStore,
+        evaluator: Evaluator,
+        ckpt_mgr: CheckpointManager,
+        train_cfg: Dict[str, Any],
+        logger: logging.Logger,
+    ) -> None:
+        self.store = store
+        self.evaluator = evaluator
+        self.ckpt_mgr = ckpt_mgr
+        self.train_cfg = train_cfg
+        self.logger = logger
 
-    def train_epoch(self, epoch: int) -> float:
-        """训练一个 epoch，返回平均 loss"""
-        self.model.train()
-        epoch_loss = 0.0
-        pbar = tqdm(self.train_loader, desc=f'Train Ep {epoch}', leave=False)
-        for imgs, lbls in pbar:
-            imgs, lbls = imgs.to(self.device), lbls.to(self.device)
-            preds = self.model(imgs)[:, 1, :, :]  # 取水稻通道
+    def train_round(
+        self,
+        model: Any,
+        round_idx: int,
+        total_rounds: int,
+        num_epochs: int,
+        train_keys: Sequence[str],
+        val_keys: Sequence[str],
+        labels: Dict[str, np.ndarray],
+        gts: Dict[str, np.ndarray],
+        class_weights: Tuple[float, float],
+        is_final_round: bool = False,
+        resume_epoch_ckpt: Optional[Dict[str, Any]] = None,
+        all_keys: Optional[Sequence[str]] = None,
+        stability_last_k: int = 0,
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Tuple[List[Dict[str, Any]], Optional[TemporalAccumulator]]:
+        eval_every = int(
+            self.train_cfg.get("final_eval_every_n_epochs", 4)
+            if is_final_round
+            else self.train_cfg.get("eval_every_n_epochs", 1)
+        )
+        save_best_epoch = bool(self.train_cfg.get("save_best_epoch", False))
+        if save_best_epoch:
+            self.logger.warning(
+                "[ORACLE / USES_GT] train.save_best_epoch=True selects checkpoints using val GT F1. "
+                "Disable for strictly GT-free experiments!"
+            )
 
-            # --- 损失计算 (与 py_code.txt 一致) ---
-            valid_mask = (lbls != 2).float()           # 忽略 class=2
-            binary_lbls = (lbls == 1).float()           # 二值化: 1=水稻, 0=非水稻
-            weights = torch.where(binary_lbls == 1, 1.0, 0.3)  # 正样本加权
+        es_cfg = self.train_cfg.get("round_early_stop", {})
+        es_enabled = bool(es_cfg.get("enabled", False))
+        es_patience = int(es_cfg.get("patience", 3))
+        es_min_delta = float(es_cfg.get("min_delta", 1e-4))
 
-            loss = (self.criterion(preds, binary_lbls) * weights * valid_mask).sum() \
-                   / (valid_mask.sum() + 1e-6)
+        best_val_gt_f1 = -1.0
+        best_val_ploss = float("inf")
+        no_improve = 0
+        epoch_records: List[Dict[str, Any]] = []
+        acc: Optional[TemporalAccumulator] = (
+            TemporalAccumulator() if (stability_last_k > 0 and all_keys is not None) else None
+        )
+        snap_start = max(1, num_epochs - stability_last_k + 1) if acc is not None else num_epochs + 1
+        eval_val_keys = list(val_keys) if val_keys else list(train_keys)
 
-            self.optimizer.zero_grad()
-            loss.backward()
-            self.optimizer.step()
-            epoch_loss += loss.item()
-            pbar.set_postfix({'loss': f'{loss.item():.4f}'})
+        def on_epoch_end(
+            epoch: int,
+            train_loss: float,
+            train_acc: float,
+            optimizer: Any,
+            scaler: Any,
+            scheduler: Any = None,
+        ) -> bool:
+            nonlocal best_val_gt_f1, best_val_ploss, no_improve
 
-        return epoch_loss / len(self.train_loader)
+            if cancel_check is not None and cancel_check():
+                raise TrainingCancelledError("训练任务已由用户取消")
 
-    def validate(self) -> Tuple[float, float, float]:
-        """验证集评估，返回 (precision, recall, f1)"""
-        from sklearn.metrics import precision_score, recall_score, f1_score
+            if acc is not None and all_keys is not None and epoch >= snap_start:
+                s_logits, s_raw = model.predict_logits_and_proba(
+                    self.store, all_keys, batch_size=int(self.train_cfg["batch_size"])
+                )
+                s_q = self.evaluator.calibrate_predictions(s_raw, class_weights, s_logits)
+                acc.update(s_logits, s_raw, s_q)
 
-        self.model.eval()
-        preds_all, labels_all = [], []
+            if self.train_cfg.get("save_epoch_checkpoint", True) and optimizer is not None:
+                self.ckpt_mgr.save_epoch_checkpoint(
+                    model=model,
+                    optimizer=optimizer,
+                    scaler=scaler,
+                    round_idx=round_idx,
+                    epoch=epoch,
+                    class_weights=class_weights,
+                    scheduler=scheduler,
+                )
 
-        with torch.no_grad():
-            for imgs, lbls in self.val_loader:
-                imgs, lbls = imgs.to(self.device), lbls.to(self.device)
-                outputs = self.model(imgs)
-                probs = torch.sigmoid(outputs[:, 1, :, :])
-                preds = (probs > 0.5).long()
+            should_eval = (epoch % max(eval_every, 1) == 0) or (epoch == num_epochs) or es_enabled or save_best_epoch
+            if not should_eval:
+                self.logger.info(
+                    f"[R{round_idx:02d} E{epoch:02d}] train_loss={train_loss:.4f} train_acc={train_acc*100:.2f}%"
+                )
+                epoch_records.append(
+                    {"epoch": epoch, "train_loss": float(train_loss), "train_acc": float(train_acc)}
+                )
+                if progress_callback is not None:
+                    step_cur = (round_idx - 1) * num_epochs + epoch
+                    step_tot = max(total_rounds * num_epochs, step_cur)
+                    progress_callback(
+                        step_cur,
+                        step_tot,
+                        f"Round {round_idx}/{total_rounds} · Epoch {epoch}/{num_epochs} | Loss={train_loss:.4f}",
+                    )
+                return False
 
-                mask = (lbls != 2)
-                if mask.sum() > 0:
-                    preds_all.append(preds[mask].cpu().numpy())
-                    labels_all.append(lbls[mask].cpu().numpy())
+            val_logits, val_probs, val_ploss = model.predict_with_loss(
+                store=self.store,
+                keys=eval_val_keys,
+                labels=labels,
+                class_weights=class_weights,
+                batch_size=int(self.train_cfg["batch_size"]),
+            )
+            val_eval_probs = (
+                self.evaluator.calibrate_predictions(val_probs, class_weights, val_logits)
+                if self.evaluator.prob_space == "q"
+                else val_probs
+            )
+            rec = self.evaluator.evaluate_val_epoch(
+                round_idx=round_idx,
+                epoch=epoch,
+                val_probs=val_eval_probs,
+                labels=labels,
+                gts=gts,
+                val_keys=eval_val_keys,
+                train_loss=train_loss,
+                train_acc=train_acc,
+                val_pseudo_loss=val_ploss,
+            )
+            epoch_records.append(rec)
 
-        if not preds_all:
-            return 0.0, 0.0, 0.0
+            if progress_callback is not None:
+                vp_f1 = rec["val_vs_pseudo"]["pooled"]["f1"]
+                step_cur = (round_idx - 1) * num_epochs + epoch
+                step_tot = max(total_rounds * num_epochs, step_cur)
+                progress_callback(
+                    step_cur,
+                    step_tot,
+                    f"Round {round_idx}/{total_rounds} · Epoch {epoch}/{num_epochs} | "
+                    f"Loss={train_loss:.4f} | F1={vp_f1:.4f}",
+                )
 
-        y_pred = np.concatenate(preds_all)
-        y_true = np.concatenate(labels_all)
+            if save_best_epoch:
+                f1 = rec["val_vs_gt"]["pooled"]["f1"]
+                if f1 > best_val_gt_f1:
+                    best_val_gt_f1 = f1
+                    model.save(self.ckpt_mgr.best_epoch_model_path(round_idx))
 
-        precision = precision_score(y_true, y_pred, zero_division=0)
-        recall = recall_score(y_true, y_pred, zero_division=0)
-        f1 = f1_score(y_true, y_pred, zero_division=0)
-        return precision, recall, f1
+            if es_enabled:
+                if val_ploss < best_val_ploss - es_min_delta:
+                    best_val_ploss = val_ploss
+                    no_improve = 0
+                else:
+                    no_improve += 1
+                    if no_improve >= es_patience:
+                        self.logger.info(
+                            f"[R{round_idx:02d} E{epoch:02d}] GT-free early stop triggered "
+                            f"(val_pseudo_loss did not improve for {es_patience} epochs)."
+                        )
+                        return True
+            return False
 
-    def run(self, epochs: int, save_path: str,
-            progress_callback: Callable = None) -> Dict:
-        """运行完整训练
+        model.fit(
+            store=self.store,
+            train_keys=train_keys,
+            labels=labels,
+            class_weights=class_weights,
+            epochs=num_epochs,
+            batch_size=int(self.train_cfg["batch_size"]),
+            lr=float(self.train_cfg["lr"]),
+            lr_schedule=str(self.train_cfg.get("lr_schedule", "cosine")),
+            min_lr=float(self.train_cfg.get("min_lr", 1e-6)),
+            round_idx=round_idx,
+            shuffle_seed=int(self.train_cfg.get("shuffle_seed", 1234)),
+            fixed_epoch_shuffle=bool(self.train_cfg.get("fixed_epoch_shuffle", False)),
+            drop_last=bool(self.train_cfg.get("drop_last", False)),
+            amp=bool(self.train_cfg.get("amp", False)),
+            channels_last=bool(self.train_cfg.get("channels_last", False)),
+            on_epoch_end=on_epoch_end,
+            resume_ckpt=resume_epoch_ckpt,
+        )
 
-        Args:
-            epochs: 训练轮数
-            save_path: 模型权重保存路径
-            progress_callback: fn(epoch, total_epochs, metrics_dict)
+        self.ckpt_mgr.clear_epoch_checkpoint()
+        return epoch_records, acc
 
-        Returns:
-            dict: {best_val_f1, save_path, ...}
-        """
-        logger.info(f"Training started: {epochs} epochs, save to {save_path}")
-        print(f"{'Epoch':<6} | {'Train Loss':<10} | {'Val P':<8} | {'Val R':<8} | {'Val F1':<8}")
-        print("-" * 55)
 
-        best_f1 = 0.0
-        metrics_log = []
+class IterativeEngine:
+    """Coordinates data loading, iterative PGPLR self-training, checkpointing, and final evaluation."""
 
-        for epoch in range(1, epochs + 1):
-            loss = self.train_epoch(epoch)
-            val_p, val_r, val_f1 = self.validate()
+    def __init__(
+        self,
+        cfg: Dict[str, Any],
+        store: Optional[PatchStore] = None,
+        model_builder: Optional[Callable[..., Any]] = None,
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.run_dir = make_run_dir(cfg)
+        self.logger = setup_logger(self.run_dir / "train.log", name=f"apd_dl.{self.run_dir.name}")
+        self.ckpt_mgr = CheckpointManager(
+            self.run_dir,
+            keep_round_models=bool(cfg["train"].get("keep_round_models", False)),
+        )
+        self.evaluator = Evaluator(self.logger, cfg["eval"])
+        self.progress_callback = progress_callback
+        self.cancel_check = cancel_check
 
-            print(f"{epoch:<6} | {loss:.4f}     | {val_p:.4f}   | {val_r:.4f}   | {val_f1:.4f}")
+        if model_builder is not None:
+            self.model_builder = model_builder
+            self.device = resolve_device(cfg["train"].get("device", "auto"), touch_torch=False)
+        else:
+            from training.models import build_model
 
-            metrics_log.append({
-                'epoch': epoch, 'loss': float(loss),
-                'val_precision': float(val_p), 'val_recall': float(val_r), 'val_f1': float(val_f1),
-            })
+            self.model_builder = build_model
+            self.device = resolve_device(cfg["train"].get("device", "auto"), touch_torch=True)
 
-            if val_f1 > best_f1:
-                best_f1 = val_f1
-                torch.save(self.model.state_dict(), save_path)
-                logger.info(f"  → Best model saved (F1={best_f1:.4f})")
+        save_json(cfg, self.run_dir / "config.json")
+        self.logger.info(
+            f"APD-DL v{__version__} (modality={cfg['data']['modality']}) | "
+            f"run_dir={self.run_dir} | device={self.device}"
+        )
 
-            if progress_callback:
-                progress_callback(epoch, epochs, {
-                    'loss': loss, 'val_f1': val_f1, 'best_f1': best_f1
-                })
+        dcfg = cfg["data"]
+        if store is not None:
+            self.store = store
+        else:
+            self.store = PatchStore(
+                patch_root=dcfg["patch_root"],
+                modality=dcfg["modality"],
+                regions=dcfg["regions"],
+                in_memory=bool(dcfg.get("in_memory", True)),
+                local_cache_dir=dcfg.get("local_cache_dir"),
+                dataset_name=dcfg.get("dataset_name"),
+            )
 
-        # 如果一直没有保存过, 最终保存一次
-        if not os.path.exists(save_path):
-            torch.save(self.model.state_dict(), save_path)
+        if len(self.store) == 0:
+            raise RuntimeError(f"No valid SE-V1 patches discovered in {dcfg['patch_root']}")
 
-        result = {
-            'best_val_f1': best_f1,
-            'save_path': save_path,
-            'epochs_completed': epochs,
-            'metrics': metrics_log,
+        self.split = make_split(
+            keys=self.store.keys,
+            test_ratio=float(dcfg["test_ratio"]),
+            val_ratio=float(dcfg["val_ratio"]),
+            split_seed=int(dcfg.get("split_seed", 42)),
+            split_file=dcfg.get("split_file"),
+        )
+        save_split(self.split, self.run_dir / "split.json")
+
+        self.train_keys = self.split["train"]
+        self.val_keys = self.split["val"]
+        self.test_keys = self.split["test"]
+        self.train_val_keys = self.train_keys + self.val_keys
+        self.all_keys = self.train_keys + self.val_keys + self.test_keys
+
+        if not self.train_keys:
+            raise RuntimeError("Training split is empty after stratification")
+
+        self.logger.info(
+            f"Split loaded: train={len(self.train_keys)} | val={len(self.val_keys)} | test={len(self.test_keys)}"
+        )
+
+        rcfg = cfg["refiner"]
+        self.refiner = PGPLRRefiner(
+            mode=rcfg["mode"],
+            pool_mode=rcfg.get("pool_mode", "candidate_topk"),
+            tau_high=rcfg["tau_high"],
+            tau_low=rcfg["tau_low"],
+            q_high=rcfg["q_high"],
+            q_low=rcfg["q_low"],
+            top_k_pos=rcfg.get("top_k_pos", 0.015),
+            top_k_neg=rcfg.get("top_k_neg", 0.020),
+            lock_confident=rcfg["lock_confident"],
+            untilt=rcfg["untilt"],
+            per_region=rcfg["per_region"],
+            adaptive_strategy=rcfg.get("adaptive_strategy", "budget"),
+            adaptive_budget_init=rcfg.get("adaptive_budget_init", 0.05),
+            adaptive_budget_decay=rcfg.get("adaptive_budget_decay", 0.8),
+            otsu_margin=rcfg.get("otsu_margin", 0.05),
+            stability_max_std_pos=(
+                rcfg.get("stability", {}).get("max_std_pos", 0.08)
+                if rcfg.get("stability", {}).get("enabled", False)
+                else None
+            ),
+            stability_max_std_neg=(
+                rcfg.get("stability", {}).get("max_std_neg", 0.10)
+                if rcfg.get("stability", {}).get("enabled", False)
+                else None
+            ),
+        )
+        self.trainer = RoundTrainer(
+            store=self.store,
+            evaluator=self.evaluator,
+            ckpt_mgr=self.ckpt_mgr,
+            train_cfg=cfg["train"],
+            logger=self.logger,
+        )
+        self.latest_labels: Dict[str, np.ndarray] = {}
+
+    def _select_quantile_pool(self) -> List[str]:
+        pool_mode = self.cfg["refiner"].get("quantile_pool", "train")
+        if pool_mode == "train":
+            return self.train_keys
+        if pool_mode == "train_val":
+            return self.train_val_keys
+        return self.all_keys
+
+    def _apply_resume(
+        self,
+    ) -> Tuple[int, Dict[str, np.ndarray], Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        res_cfg = self.cfg["train"].get("resume", {})
+        res_dir = res_cfg.get("run_dir")
+        if not res_dir:
+            return 1, self.store.get_initial_labels(self.all_keys), None, []
+
+        res_path = Path(res_dir)
+        res_round = res_cfg.get("round")
+        epoch_ckpt = None
+        history_rounds: List[Dict[str, Any]] = []
+
+        hist_path = res_path / "history.json"
+        if hist_path.exists():
+            prev_hist = load_json(hist_path)
+            history_rounds = list(prev_hist.get("rounds", []))
+
+        if res_round is None:
+            label_files = sorted((res_path / "labels").glob("round_*_labels.npz"))
+            if not label_files:
+                return 1, self.store.get_initial_labels(self.all_keys), None, []
+            res_round = int(label_files[-1].stem.split("_")[1])
+
+        lbl_path = res_path / "labels" / f"round_{res_round:02d}_labels.npz"
+        lock_path = res_path / "labels" / f"round_{res_round:02d}_lock.npz"
+        labels = CheckpointManager.load_labels(lbl_path)
+        if lock_path.exists():
+            self.refiner.import_state(CheckpointManager.load_lock_state(lock_path))
+
+        ckpt_path = res_path / "models" / "last_epoch_ckpt.pt"
+        if res_cfg.get("epoch") is not None and ckpt_path.exists():
+            epoch_ckpt = CheckpointManager.load_epoch_checkpoint(ckpt_path, map_location=self.device)
+            start_round = int(epoch_ckpt["round_idx"])
+            self.logger.info(f"Resuming mid-round: round={start_round}, epoch={epoch_ckpt['epoch']}")
+            return start_round, labels, epoch_ckpt, history_rounds
+
+        start_round = int(res_round) + 1
+        self.logger.info(f"Resuming from completed round {res_round} -> starting round {start_round}")
+        return start_round, labels, None, history_rounds
+
+    @staticmethod
+    def _cleanup_gpu() -> None:
+        gc.collect()
+        import sys
+
+        if "torch" in sys.modules:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    def run(self) -> Dict[str, Any]:
+        try:
+            return self._run_impl()
+        finally:
+            close_logger(self.logger)
+
+    def _run_impl(self) -> Dict[str, Any]:
+        total_rounds = int(self.cfg["train"]["rounds"])
+        base_epochs = int(self.cfg["train"]["epochs"])
+        final_epochs = int(self.cfg["train"]["final_epochs"])
+        deterministic_cudnn = not bool(self.cfg["train"].get("cudnn_benchmark", False))
+        pool_keys = self._select_quantile_pool()
+        mode = str(self.cfg["train"].get("mode", "scratch"))
+        base_weight = self.cfg["train"].get("base_weight")
+
+        gts = self.store.get_gts(self.all_keys)
+        start_round, labels, resume_epoch_ckpt, history_rounds = self._apply_resume()
+        self.latest_labels = labels
+
+        stop_cfg = self.cfg.get("stopping", {})
+        stop_enabled = bool(stop_cfg.get("enabled", False))
+        min_change = float(stop_cfg.get("min_change_ratio", 0.001))
+        cons_tol = float(stop_cfg.get("consistency_tol", 1e-6))
+        stop_patience = int(stop_cfg.get("patience", 1))
+        prev_consistency: Optional[float] = None
+        converged_streak = 0
+
+        final_model_path: Optional[Path] = None
+        final_mean_bundle = None
+        final_weights: Tuple[float, float] = (0.5, 0.5)
+        r = start_round
+
+        while r <= total_rounds:
+            if self.cancel_check is not None and self.cancel_check():
+                raise TrainingCancelledError("训练任务已由用户取消")
+
+            is_final = (r == total_rounds)
+            round_epochs = (final_epochs if total_rounds > 1 else base_epochs) if is_final else base_epochs
+            self.logger.info(
+                f"========== Round {r:02d}/{total_rounds:02d} "
+                f"(epochs={round_epochs}, lr_schedule={self.cfg['train'].get('lr_schedule', 'cosine')}) =========="
+            )
+
+            pseudo_stats = self.evaluator.log_pseudo_label_status(
+                r, labels, gts, self.train_val_keys, self.all_keys
+            )
+
+            w_r, w_n = compute_class_weights(labels, self.train_keys, mode=self.cfg["loss"]["mode"])
+            final_weights = (w_r, w_n)
+            self.logger.info(f"[Round {r:02d} Weights] w_R={w_r:.4f}, w_N={w_n:.4f}")
+
+            set_seed(int(self.cfg["seed"]), deterministic_cudnn=deterministic_cudnn)
+            model = self.model_builder(
+                self.cfg["model"]["name"],
+                device=self.device,
+                **self.cfg["model"]["params"],
+            )
+            if mode == "finetune" and base_weight and os.path.exists(str(base_weight)):
+                if hasattr(model, "load_pretrained"):
+                    model.load_pretrained(base_weight)
+                else:
+                    model.load(base_weight)
+                self.logger.info(f"[Round {r:02d}] Loaded finetune base_weight: {base_weight}")
+
+            stab_cfg = self.cfg["refiner"].get("stability", {})
+            stab_enabled = bool(stab_cfg.get("enabled", False))
+            stab_last_k = int(stab_cfg.get("last_k", 4)) if stab_enabled else 0
+            epoch_records, temp_acc = self.trainer.train_round(
+                model=model,
+                round_idx=r,
+                total_rounds=total_rounds,
+                num_epochs=round_epochs,
+                train_keys=self.train_keys,
+                val_keys=self.val_keys,
+                labels=labels,
+                gts=gts,
+                class_weights=(w_r, w_n),
+                is_final_round=is_final,
+                resume_epoch_ckpt=resume_epoch_ckpt if r == start_round else None,
+                all_keys=self.all_keys if stab_enabled else None,
+                stability_last_k=stab_last_k,
+                progress_callback=self.progress_callback,
+                cancel_check=self.cancel_check,
+            )
+            save_json(epoch_records, self.ckpt_mgr.epoch_metrics_dir / f"round_{r:02d}.json")
+
+            model_path = self.ckpt_mgr.round_model_path(r, is_final=is_final)
+            model.save(model_path)
+            final_model_path = model_path
+
+            bs = int(self.cfg["train"]["batch_size"])
+            std_map: Optional[Dict[str, np.ndarray]] = None
+            if temp_acc is not None and temp_acc.count > 0:
+                all_logits, all_raw_probs, all_q_probs, std_map = temp_acc.finalize()
+                mean_pool_std = float(np.mean([np.mean(std_map[k]) for k in pool_keys]))
+                self.logger.info(
+                    f"[Round {r:02d} Temporal Stability] snapshots={temp_acc.count} | mean_q_std(train)={mean_pool_std:.4f}"
+                )
+            else:
+                all_logits, all_raw_probs = model.predict_logits_and_proba(self.store, self.all_keys, batch_size=bs)
+                all_q_probs = self.evaluator.calibrate_predictions(all_raw_probs, (w_r, w_n), all_logits)
+
+            if is_final and stab_enabled and bool(stab_cfg.get("use_mean_for_final", True)) and temp_acc is not None and temp_acc.count > 0:
+                final_mean_bundle = (all_logits, all_raw_probs, all_q_probs)
+            elif is_final:
+                final_mean_bundle = None
+
+            eval_probs = all_q_probs if self.evaluator.prob_space == "q" else all_raw_probs
+            r_train_gt = self.evaluator.evaluate_split_gt(f"Round {r:02d} train GT", eval_probs, gts, self.train_keys, 0.5)
+            r_val_gt = self.evaluator.evaluate_split_gt(f"Round {r:02d} val GT", eval_probs, gts, self.val_keys, 0.5)
+            r_test_gt = self.evaluator.evaluate_split_gt(
+                f"Round {r:02d} test GT", eval_probs, gts, self.test_keys, 0.5, log_regions=True
+            )
+            r_val_pseudo = self.evaluator.evaluate_split_pseudo(
+                f"Round {r:02d} val Pseudo",
+                eval_probs,
+                labels,
+                self.val_keys if self.val_keys else self.train_keys,
+                0.5,
+            )
+
+            refiner_info: Dict[str, Any] = {}
+            diff_info: Dict[str, float] = {}
+            skip_refine = is_final and bool(self.cfg["train"].get("skip_final_round_refine", True))
+
+            if not skip_refine:
+                new_labels, refiner_info = self.refiner.update(
+                    labels=labels,
+                    probs=all_raw_probs,
+                    all_keys=self.all_keys,
+                    pool_keys=pool_keys,
+                    round_idx=r,
+                    class_weights=(w_r, w_n),
+                    logits=all_logits,
+                    std_map=std_map,
+                )
+                diff_info = diff_stats(labels, new_labels, all_q_probs, pool_keys)
+                stab_msg = ""
+                if refiner_info.get("stability_enabled"):
+                    stab_msg = (
+                        f" | stab_blocked(+/-)="
+                        f"{refiner_info.get('stability_blocked_pos', 0)}/{refiner_info.get('stability_cand_pos', 0)}, "
+                        f"{refiner_info.get('stability_blocked_neg', 0)}/{refiner_info.get('stability_cand_neg', 0)}"
+                    )
+                self.logger.info(
+                    f"[Round {r:02d} PGPLR ({refiner_info.get('pool_mode', 'paper')})] "
+                    f"change_ratio={diff_info['change_ratio']*100:.3f}% | "
+                    f"consistency={diff_info['consistency']*100:.2f}% | "
+                    f"Q_hi={refiner_info.get('q_hi', 0.0):.4f} (eff={refiner_info.get('eff_hi', 0.0):.4f}) | "
+                    f"Q_lo={refiner_info.get('q_lo', 0.0):.4f} (eff={refiner_info.get('eff_lo', 0.0):.4f}){stab_msg}"
+                )
+                labels = new_labels
+                self.latest_labels = labels
+                self.ckpt_mgr.save_labels(r, labels)
+                if refiner_info.get("pool_mode") == "global_lock":
+                    self.ckpt_mgr.save_lock_state(r, self.refiner.export_state())
+
+            round_summary = {
+                "round": r,
+                "epochs": round_epochs,
+                "weights": {"w_R": w_r, "w_N": w_n},
+                "pseudo_labels": pseudo_stats,
+                "val_pseudo_0.5": r_val_pseudo,
+                "train_gt_0.5": r_train_gt,
+                "val_gt_0.5": r_val_gt,
+                "test_gt_0.5": r_test_gt,
+                "refiner": refiner_info,
+                "diff_stats": diff_info,
+            }
+            history_rounds.append(round_summary)
+            save_json({"version": __version__, "rounds": history_rounds}, self.run_dir / "history.json")
+
+            del model
+            self._cleanup_gpu()
+
+            if stop_enabled and not is_final and diff_info:
+                cr = diff_info["change_ratio"]
+                cons = diff_info["consistency"]
+                cons_ok = (prev_consistency is None) or (cons >= prev_consistency - cons_tol)
+                if cr < min_change and cons_ok:
+                    converged_streak += 1
+                    if converged_streak >= stop_patience and r < total_rounds - 1:
+                        self.logger.info(
+                            f"Pseudo-labels converged at round {r} (change_ratio={cr:.5f} < {min_change}); "
+                            f"jumping directly to final retrain round {total_rounds}."
+                        )
+                        r = total_rounds
+                        prev_consistency = cons
+                        continue
+                else:
+                    converged_streak = 0
+                prev_consistency = cons
+
+            r += 1
+
+        assert final_model_path is not None
+        final_model = self.model_builder(
+            self.cfg["model"]["name"],
+            device=self.device,
+            **self.cfg["model"]["params"],
+        )
+        final_model.load(final_model_path)
+
+        if final_mean_bundle is not None:
+            f_logits, f_raw_probs, f_q_probs = final_mean_bundle
+            self.logger.info("Using last-K temporal mean predictions for Final Evaluation.")
+        else:
+            bs = int(self.cfg["train"]["batch_size"])
+            f_logits, f_raw_probs = final_model.predict_logits_and_proba(self.store, self.all_keys, batch_size=bs)
+            f_q_probs = self.evaluator.calibrate_predictions(f_raw_probs, final_weights, f_logits)
+
+        final_eval = self.evaluator.final_evaluate(
+            raw_probs=f_raw_probs,
+            q_probs=f_q_probs,
+            labels=labels,
+            gts=gts,
+            train_keys=self.train_keys,
+            val_keys=self.val_keys,
+            test_keys=self.test_keys,
+        )
+
+        # Re-save final_model.pt with calibrated metadata so inference knows (w_R, w_N), prob_space, and threshold
+        if hasattr(final_model, "save_with_metadata"):
+            final_model.save_with_metadata(
+                final_model_path,
+                extra={
+                    "version": __version__,
+                    "modality": self.cfg["data"]["modality"],
+                    "class_weights": [float(final_weights[0]), float(final_weights[1])],
+                    "prob_space": self.cfg["eval"]["prob_space"],
+                    "final_threshold": float(final_eval["final_threshold"]),
+                    "final_threshold_mode": self.cfg["eval"]["final_threshold"],
+                },
+            )
+
+        history = {
+            "version": __version__,
+            "modality": self.cfg["data"]["modality"],
+            "run_dir": str(self.run_dir),
+            "final_model_path": str(final_model_path),
+            "final_weights": {"w_R": final_weights[0], "w_N": final_weights[1]},
+            "rounds": history_rounds,
+            **final_eval,
         }
-        logger.info(f"Training done: best_f1={best_f1:.4f}")
-        return result
+        save_json(history, self.run_dir / "history.json")
+
+        if self.cfg.get("local_work_dir"):
+            dst = Path(self.cfg["output_dir"]) / self.run_dir.name
+            self.logger.info(f"Syncing local run directory to {dst} ...")
+            sync_directory(self.run_dir, dst)
+
+        return history
 
 
-# ==================== AP-UDL 主流程 ====================
+# ==================== Web Pipeline Bridge (SE-V1) ====================
 
-def run_apudl_pipeline(
-    train_img_paths: List[str],
-    train_lbl_paths: List[str],
-    val_img_paths: List[str],
-    val_lbl_paths: List[str],
-    test_img_paths: List[str],
-    test_gt_paths: List[str],
+def _export_refined_geotiffs(
+    store: PatchStore,
+    labels: Dict[str, np.ndarray],
+    pseudo_dir: Path,
+) -> None:
+    """Write refined pseudo-labels back to `{dataset_name}_label_pseudo/` GeoTIFFs when GeoTIFF pairs exist."""
+    pair_map = store.pair_paths
+    if not pair_map:
+        return
+    pseudo_dir.mkdir(parents=True, exist_ok=True)
+    import rasterio
+
+    for key, (_, lbl_fp, _) in pair_map.items():
+        if key not in labels:
+            continue
+        arr = labels[key].astype(np.uint8)
+        if lbl_fp.suffix.lower() in (".tif", ".tiff") and lbl_fp.exists():
+            with rasterio.open(lbl_fp) as src:
+                prof = src.profile.copy()
+            prof.update(count=1, dtype="uint8", compress="lzw")
+            out_fp = pseudo_dir / lbl_fp.name
+            with rasterio.open(out_fp, "w", **prof) as dst:
+                dst.write(arr, 1)
+        elif lbl_fp.suffix.lower() == ".npy":
+            np.save(pseudo_dir / lbl_fp.name, arr)
+
+
+def run_apd_dl_pipeline(
     dataset_name: str,
     training_base_dir: str,
     weights_dir: str,
-    arch: str = 'unet',
-    mode: str = 'scratch',
+    arch: str = "unet",
+    mode: str = "scratch",
     base_weight: Optional[str] = None,
-    rounds: int = 7,
-    epochs_per_round: int = 13,
+    rounds: int = 11,
+    epochs_per_round: int = 9,
+    final_epochs: int = 32,
     batch_size: int = 15,
     lr: float = 1e-4,
-    device: torch.device = None,
-    progress_callback: Callable = None,
-) -> Dict:
-    """AP-UDL 多轮自训练主流程
+    lr_schedule: str = "cosine",
+    loss_mode: str = "paper",
+    refiner_mode: str = "paper",
+    pool_mode: str = "candidate_topk",
+    tau_high: float = 0.90,
+    tau_low: float = 0.10,
+    top_k_pos: float = 0.015,
+    top_k_neg: float = 0.020,
+    quantile_pool: str = "train",
+    untilt: bool = True,
+    stability_enabled: bool = False,
+    prob_space: str = "q",
+    final_threshold: str = "0.5",
+    val_ratio: float = 0.2,
+    test_ratio: float = 0.0,
+    seed: int = 42,
+    device: str = "auto",
+    model_builder: Optional[Callable[..., Any]] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Dict[str, Any]:
+    """Run APD-DL v2.2 SE-V1 closed-loop self-training for Web / API tasks."""
+    store = PatchStore(
+        patch_root=training_base_dir,
+        modality="sev1",
+        regions=[dataset_name],
+        in_memory=True,
+        dataset_name=dataset_name,
+    )
+    eff_test_ratio = test_ratio if test_ratio > 0.0 else (0.2 if store.has_valid_gt() and len(store) >= 5 else 0.0)
+    eff_val_ratio = val_ratio if len(store) >= 2 else 0.0
 
-    流程 (与 py_code.txt run_pipeline 一致):
-        Round 1: 用原始 TriMask 伪标签训练 → LabelRefiner 更新标签
-        Round 2-7: 用更新后的标签训练 → LabelRefiner 更新标签
-        最终: 在 GT 上评估
+    cfg = load_config(
+        overrides={
+            "run_name": f"sev1_{dataset_name}_{arch}",
+            "seed": seed,
+            "data": {
+                "patch_root": training_base_dir,
+                "dataset_name": dataset_name,
+                "modality": "sev1",
+                "regions": [dataset_name],
+                "in_memory": True,
+                "val_ratio": eff_val_ratio,
+                "test_ratio": eff_test_ratio,
+                "split_seed": seed,
+            },
+            "model": {
+                "name": arch,
+                "params": {
+                    "in_channels": 64,
+                    "base_channels": 64,
+                    "out_channels": 1,
+                },
+            },
+            "train": {
+                "mode": mode,
+                "base_weight": base_weight,
+                "rounds": rounds,
+                "epochs": epochs_per_round,
+                "final_epochs": final_epochs if rounds > 1 else epochs_per_round,
+                "batch_size": batch_size,
+                "lr": lr,
+                "lr_schedule": lr_schedule,
+                "device": device,
+                "save_epoch_checkpoint": False,
+                "keep_round_models": False,
+                "skip_final_round_refine": True,
+            },
+            "loss": {"mode": loss_mode},
+            "refiner": {
+                "mode": refiner_mode,
+                "pool_mode": pool_mode,
+                "tau_high": tau_high,
+                "tau_low": tau_low,
+                "top_k_pos": top_k_pos,
+                "top_k_neg": top_k_neg,
+                "quantile_pool": quantile_pool,
+                "untilt": untilt,
+                "stability": {"enabled": stability_enabled},
+            },
+            "eval": {
+                "prob_space": prob_space,
+                "final_threshold": final_threshold,
+                "report_both_spaces": True,
+            },
+            "output_dir": os.path.join(training_base_dir, "runs"),
+        }
+    )
 
-    Args:
-        train_img_paths: 训练集影像路径
-        train_lbl_paths: 训练集标签路径 (原始伪标签)
-        val_img_paths: 验证集影像路径
-        val_lbl_paths: 验证集标签路径
-        test_img_paths: 测试集影像路径 (如有 GT)
-        test_gt_paths: 测试集 GT 路径
-        dataset_name: 数据集名 (用于目录定位)
-        training_base_dir: training_data/ 目录
-        weights_dir: 权重保存目录
-        arch: 模型架构 ('unet' | 其他)
-        mode: 'scratch' (从头) | 'finetune' (微调)
-        base_weight: fine-tune 模式的基础权重路径
-        rounds: AP-UDL 轮数
-        epochs_per_round: 每轮 epoch 数
-        batch_size: batch size
-        lr: learning rate
-        device: 计算设备
-        progress_callback: fn(current, total, message)
+    engine = IterativeEngine(
+        cfg=cfg,
+        store=store,
+        model_builder=model_builder,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
+    )
+    history = engine.run()
 
-    Returns:
-        dict: 训练结果 {rounds, best_f1, model_path, ...}
-    """
-    from training.dataset import create_dataloaders, TrainingPatchDataset
-    from training.label_refiner import LabelRefiner, LabelStats
+    # Export refined pseudo-labels if multiple rounds ran
+    if rounds > 1 and engine.latest_labels:
+        pseudo_dir = Path(training_base_dir) / f"{dataset_name}_label_pseudo"
+        _export_refined_geotiffs(store, engine.latest_labels, pseudo_dir)
 
-    if device is None:
-        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    # Copy final model into backend/weights/{arch}/ so Prediction Mode discovers it immediately
+    arch_weights_dir = Path(weights_dir) / arch
+    arch_weights_dir.mkdir(parents=True, exist_ok=True)
+    export_name = f"{arch}64_apddl_{dataset_name}_r{rounds}.pth"
+    exported_weight_path = arch_weights_dir / export_name
+    src_model_path = Path(history["final_model_path"])
+    if src_model_path.exists():
+        shutil.copy2(src_model_path, exported_weight_path)
 
-    logger.info(f"AP-UDL pipeline: arch={arch}, mode={mode}, rounds={rounds}, "
-                f"epochs={epochs_per_round}, batch={batch_size}, lr={lr}")
-    logger.info(f"Data: train={len(train_img_paths)}, val={len(val_img_paths)}, "
-                f"test={len(test_img_paths)}")
+    # Choose primary metrics: GT test/val if GT exists, else pseudo-label val metrics
+    if history.get("has_gt") and history["final_test"]["pooled"]["tp"] + history["final_test"]["pooled"]["tn"] + history["final_test"]["pooled"]["fp"] + history["final_test"]["pooled"]["fn"] > 0:
+        pm = history["final_test"]["pooled"]
+        metric_source = "test_gt"
+    elif history.get("has_gt") and history["final_val_gt"]["pooled"]["tp"] + history["final_val_gt"]["pooled"]["tn"] > 0:
+        pm = history["final_val_gt"]["pooled"]
+        metric_source = "val_gt"
+    else:
+        pm = history["final_val_pseudo"]["pooled"]
+        metric_source = "val_pseudo"
 
-    # 测试集 DataLoader (GT)
-    test_loader = None
-    if len(test_img_paths) > 0 and len(test_gt_paths) > 0:
-        test_dataset = TrainingPatchDataset(test_img_paths, test_gt_paths)
-        test_loader = DataLoader(
-            test_dataset, batch_size=batch_size, shuffle=False
-        )
-
-    # 训练集 + 验证集的总标签路径 (用于 LabelRefiner)
-    all_train_val_img = train_img_paths + val_img_paths
-    all_train_val_lbl = train_lbl_paths + val_lbl_paths
-
-    # 用于 round 1 的标签路径副本
-    current_train_lbl = train_lbl_paths[:]
-    current_val_lbl = val_lbl_paths[:]
-
-    best_model_path = None
-    round_results = []
-
-    for round_idx in range(1, rounds + 1):
-        if progress_callback:
-            progress_callback(round_idx, rounds,
-                              f'Round {round_idx}/{rounds} 开始训练...')
-
-        logger.info(f"\n{'='*20} Round {round_idx} / {rounds} {'='*20}")
-
-        # --- 标签统计 ---
-        pseudo_ver = 'original' if round_idx == 1 else 'pseudo'
-        all_pseudo_paths = current_train_lbl + current_val_lbl
-        cnt0, cnt1, cnt2, total = LabelStats.count_pixel_classes(all_pseudo_paths)
-        logger.info(f"Round {round_idx} labels: class0={cnt0}, class1={cnt1}, "
-                    f"class2={cnt2}, total={total}")
-
-        # --- 创建 DataLoader ---
-        train_loader = create_dataloaders(
-            train_img_paths, current_train_lbl,
-            batch_size=batch_size, shuffle=True
-        )
-        val_loader = create_dataloaders(
-            val_img_paths, current_val_lbl,
-            batch_size=batch_size, shuffle=False
-        )
-
-        # --- 创建/加载模型 ---
-        model = UNetTrain(in_channels=64, num_classes=2)
-        if mode == 'finetune' and base_weight and os.path.exists(base_weight):
-            try:
-                state_dict = torch.load(base_weight, map_location=device)
-                model.load_state_dict(state_dict, strict=False)
-                logger.info(f"Loaded base weight: {base_weight}")
-            except Exception as e:
-                logger.warning(f"Failed to load base weight: {e}, starting from scratch")
-
-        model = model.to(device)
-
-        # --- 训练 ---
-        trainer = Trainer(model, train_loader, val_loader, lr=lr, device=device)
-        save_path = os.path.join(weights_dir, f"unet64_round{round_idx}.pth")
-
-        def _train_progress(epoch, total_epochs, metrics):
-            if progress_callback:
-                progress_callback(
-                    round_idx, rounds,
-                    f'Round {round_idx} 训练中: Epoch {epoch}/{total_epochs}, '
-                    f'Loss={metrics["loss"]:.4f}, F1={metrics["val_f1"]:.4f}'
-                )
-
-        trainer.run(epochs=epochs_per_round, save_path=save_path,
-                    progress_callback=_train_progress)
-        best_model_path = save_path
-
-        # --- 更新伪标签 (除最后一轮外) ---
-        if round_idx < rounds:
-            if progress_callback:
-                progress_callback(round_idx, rounds,
-                                  f'Round {round_idx} 更新伪标签...')
-
-            logger.info("Updating pseudo-labels with LabelRefiner...")
-            pseudo_dir = os.path.join(
-                training_base_dir, f'{dataset_name}_label_pseudo'
-            )
-
-            # 只更新训练集和验证集的标签
-            LabelRefiner.update(
-                model, all_train_val_img, all_train_val_lbl,
-                pseudo_dir, device=device
-            )
-
-            # 后续轮次使用更新后的标签
-            pseudo_lbl_dir = pseudo_dir
-            current_train_lbl = [
-                os.path.join(pseudo_lbl_dir, os.path.basename(p))
-                for p in train_lbl_paths
-            ]
-            current_val_lbl = [
-                os.path.join(pseudo_lbl_dir, os.path.basename(p))
-                for p in val_lbl_paths
-            ]
-
-        # --- 清理 CUDA 缓存 ---
-        del model, trainer, train_loader, val_loader
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-        round_results.append({
-            'round': round_idx,
-            'pseudo_version': pseudo_ver,
-            'label_stats': {'class_0': cnt0, 'class_1': cnt1, 'class_2': cnt2, 'total': total},
-            'model_path': save_path,
-        })
-
-    # --- 最终 GT 评估 ---
-    final_metrics = {'precision': 0, 'recall': 0, 'f1': 0, 'ioa': 0}
-    if test_loader is not None and os.path.exists(best_model_path):
-        if progress_callback:
-            progress_callback(rounds, rounds, '最终 GT 评估...')
-
-        logger.info("Performing final evaluation on Ground Truth...")
-        final_metrics = _evaluate_on_gt(best_model_path, test_loader, device)
-
-    result = {
-        'status': 'completed',
-        'arch': arch,
-        'mode': mode,
-        'rounds': rounds,
-        'epochs_per_round': epochs_per_round,
-        'batch_size': batch_size,
-        'lr': lr,
-        'num_patches': len(train_img_paths) + len(val_img_paths),
-        'best_model_path': best_model_path,
-        'final_metrics': final_metrics,
-        'round_results': round_results,
-        'device': str(device),
+    final_metrics = {
+        "precision": round(float(pm["precision"]), 4),
+        "recall": round(float(pm["recall"]), 4),
+        "f1": round(float(pm["f1"]), 4),
+        "iou": round(float(pm["iou"]), 4),
+        "ioa": round(float(pm["iou"]), 4),
+        "oa": round(float(pm["oa"]), 4),
+        "source": metric_source,
     }
 
-    logger.info(f"AP-UDL pipeline completed: {json.dumps(final_metrics, indent=2)}")
-    return result
+    last_diff = {}
+    for rs in reversed(history["rounds"]):
+        if rs.get("diff_stats"):
+            last_diff = rs["diff_stats"]
+            break
 
-
-def _evaluate_on_gt(model_path: str, test_loader: DataLoader,
-                    device: torch.device) -> Dict:
-    """在 GT 测试集上做最终评估 (与 py_code.txt FinalTester 一致)"""
-    from sklearn.metrics import confusion_matrix
-
-    model = UNetTrain(in_channels=64, num_classes=2).to(device)
-    model.load_state_dict(torch.load(model_path, map_location=device))
-    model.eval()
-
-    all_preds, all_gts = [], []
-
-    with torch.no_grad():
-        for imgs, gts in tqdm(test_loader, desc="Testing on GT"):
-            imgs, gts = imgs.to(device), gts.to(device)
-            probs = torch.sigmoid(model(imgs)[:, 1, :, :])
-            preds = (probs > 0.5).long()
-
-            valid_mask = (gts != 255)
-            if valid_mask.sum() > 0:
-                all_preds.append(preds[valid_mask].cpu().numpy())
-                all_gts.append(gts[valid_mask].cpu().numpy())
-
-    if not all_gts:
-        logger.warning("No valid GT pixels found for final evaluation")
-        return {'precision': 0, 'recall': 0, 'f1': 0, 'ioa': 0, 'oa': 0}
-
-    y_pred = np.concatenate(all_preds)
-    y_true = np.concatenate(all_gts)
-
-    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
-    precision = tp / (tp + fp + 1e-6)
-    recall = tp / (tp + fn + 1e-6)
-    f1 = 2 * precision * recall / (precision + recall + 1e-6)
-    ioa = tp / (tp + fp + fn + 1e-6)
-    oa = (tp + tn) / (tp + tn + fp + fn + 1e-6)
-
-    metrics = {
-        'precision': round(float(precision), 4),
-        'recall': round(float(recall), 4),
-        'f1': round(float(f1), 4),
-        'ioa': round(float(ioa), 4),
-        'oa': round(float(oa), 4),
+    return {
+        "status": "completed",
+        "version": __version__,
+        "modality": "sev1",
+        "arch": arch,
+        "mode": mode,
+        "rounds": rounds,
+        "epochs_per_round": epochs_per_round,
+        "final_epochs": final_epochs if rounds > 1 else epochs_per_round,
+        "lr_schedule": lr_schedule,
+        "pool_mode": pool_mode,
+        "prob_space": history["prob_space"],
+        "final_threshold": round(float(history["final_threshold"]), 4),
+        "final_threshold_mode": history["final_threshold_mode"],
+        "final_weights": history["final_weights"],
+        "last_pgplr_diff": last_diff,
+        "num_patches": len(store),
+        "best_model_path": str(exported_weight_path),
+        "run_dir": history["run_dir"],
+        "final_metrics": final_metrics,
+        "round_results": history["rounds"],
+        "device": str(engine.device),
     }
-    logger.info(f"Final GT metrics: {json.dumps(metrics)}")
-    return metrics
+
+
+# Backward-compatible alias
+run_apudl_pipeline = run_apd_dl_pipeline

@@ -1,14 +1,12 @@
 """
-GEE 训练数据生成模块
-负责光学影像合成 + TriMask-RVW 伪标签生成 + Satellite Embedding 下载
+GEE 训练数据生成模块 (APD-DL v2.2 口径)
+负责光学影像合成 + TriMask-RVW 先验伪标签生成 + Satellite Embedding V1 (SE-V1) 下载
 
 流程:
   1. 加载多源光学影像 → 统一波段名 → 去云 → 中值合成
-  2. CIE xy 色度空间 → 三次曲线 + NDVI/NDWI → 三类伪标签 (0/1/2)
-  3. 下载 Satellite Embedding V1 (64波段)
-  4. 导出为对齐数组，供后续切 patch 使用
-
-参考: py_code.txt (TriMask-RVW + AP-UDL) + js代码.txt (GEE JS实现)
+  2. CIE xy 色度空间 → 三次曲线下界 (收紧5%/放宽10%) + NDVI/NDWI 双约束 → 三类伪标签 (0/1/2)
+  3. 下载 Satellite Embedding V1 (64波段, A00~A63)
+  4. 导出为对齐数组，供后续切 256×256 patch 使用
 """
 import io
 import logging
@@ -170,10 +168,9 @@ def _load_optical_collection(
 
 def _to_cie_xy(image: ee.Image) -> ee.Image:
     """
-    将影像从 RGB → CIE xy 色度空间
+    将影像从 (SWIR1, NIR, RED) → CIE xy 色度空间 (APD-DL v2.2 论文 3.1.1 口径)
 
-    R=SWIR1, G=NIR, B=Red (TriMask-RVW 的映射)
-    参考 js代码.txt 第61-74行
+    R=SWIR1, G=NIR, B=Red
     """
     R = image.select('SWIR1')  # Landsat SR_B6 / Sentinel B11
     G = image.select('NIR')    # Landsat SR_B5 / Sentinel B8
@@ -184,95 +181,110 @@ def _to_cie_xy(image: ee.Image) -> ee.Image:
     Z = G.multiply(0.0565).add(B.multiply(5.5943))
 
     total = X.add(Y).add(Z)
-    x = X.divide(total).rename('CIE_x')
-    y = Y.divide(total).rename('CIE_y')
+    valid = total.gt(1e-6).rename('CIE_valid')
+    safe_total = total.where(valid.Not(), 1.0)
+    x = X.divide(safe_total).where(valid.Not(), 0.0).rename('CIE_x')
+    y = Y.divide(safe_total).where(valid.Not(), 0.0).rename('CIE_y')
 
-    return image.addBands([x, y])
+    return image.addBands([x, y, valid])
 
 
 def _compute_vegetation_indices(image: ee.Image) -> ee.Image:
-    """计算 NDVI 和 NDWI"""
+    """计算 NDVI 和 NDWI（带分母零值保护）"""
     red = image.select('RED')
     nir = image.select('NIR')
     green = image.select('GREEN')
 
-    ndvi = nir.subtract(red).divide(nir.add(red)).rename('NDVI')
-    ndwi = green.subtract(nir).divide(green.add(nir)).rename('NDWI')
+    ndvi_den = nir.add(red)
+    ndwi_den = green.add(nir)
+    ndvi_valid = ndvi_den.abs().gt(1e-6)
+    ndwi_valid = ndwi_den.abs().gt(1e-6)
 
-    return image.addBands([ndvi, ndwi])
+    ndvi = (nir.subtract(red)
+            .divide(ndvi_den.where(ndvi_valid.Not(), 1.0))
+            .where(ndvi_valid.Not(), 0.0)
+            .rename('NDVI'))
+    ndwi = (green.subtract(nir)
+            .divide(ndwi_den.where(ndwi_valid.Not(), 1.0))
+            .where(ndwi_valid.Not(), 0.0)
+            .rename('NDWI'))
+    idx_valid = ndvi_valid.And(ndwi_valid).rename('IDX_valid')
+
+    return image.addBands([ndvi, ndwi, idx_valid])
 
 
 def generate_tri_mask_rvw(
     composite: ee.Image,
+    tighten_factor: float = 1.05,
+    relax_factor: float = 0.90,
+    x_min: float = 0.235,
+    x_max: float = 0.346,
+    y_max: float = 0.50,
+    ndvi_min: float = 0.05,
+    ndvi_max: float = 0.40,
+    ndwi_min: float = -0.30,
+    ndwi_max: float = -0.10,
+    allow_region_b_upgrade: bool = True,
 ) -> ee.Image:
     """
-    基于 TriMask-RVW 算法生成三类伪标签
+    基于 APD-DL v2.2 (论文 3.1.1 / Fig.4) TriMask-RVW 算法生成三类先验伪标签
 
-    标签:
-      0 = 非水稻 (Non-rice)
-      1 = 水稻 (Rice)
-      2 = 不确定 (Uncertain, 训练时忽略)
-
-    参考 js代码.txt 第80-146行
+    规则:
+      - 基线框: 0.235 < CIE_x < 0.346 且 CIE_y < 0.50
+      - 仅对三次曲线下界 y_lower 乘性缩放:
+          Region A (收紧 5%): y > 1.05 * y_lower
+          Region B 缓冲带 (放宽 10%): y > 0.90 * y_lower 且不在 Region A
+      - 生理-水文双约束:
+          NDVI in (0.05, 0.40) 且 NDWI in (-0.30, -0.10)
+      - 标签赋值:
+          0 = 非水稻 (Region A U Region B 之外)
+          1 = 水稻 (Region A 且双约束满足；allow_region_b_upgrade=True 时 Region B 且双约束满足也升级为 1)
+          2 = 不确定 (Region A/B 内未满足双约束，或 allow_region_b_upgrade=False 时的 Region B)
     """
     cie_x = composite.select('CIE_x')
     cie_y = composite.select('CIE_y')
+    cie_valid = composite.select('CIE_valid')
     ndvi = composite.select('NDVI')
     ndwi = composite.select('NDWI')
+    idx_valid = composite.select('IDX_valid')
 
-    # ---- 3.1 三次曲线决策下界 ----
+    # ---- 1. 三次曲线决策下界 ----
     y_lower = (cie_x.pow(3).multiply(282.82119)
                .subtract(cie_x.pow(2).multiply(227.05549))
                .add(cie_x.multiply(60.62184))
                .subtract(5.03751)
                .rename('y_lower'))
 
-    # ---- 3.2 三层边界 ----
-    xMinBase = 0.235
-    xMaxBase = 0.346
-    xRange = xMaxBase - xMinBase
+    # ---- 2. 色度框与双层下界 (仅缩放 y_lower) ----
+    in_box = (cie_valid.gt(0)
+              .And(cie_x.gt(x_min))
+              .And(cie_x.lt(x_max))
+              .And(cie_y.lt(y_max)))
 
-    tightenRatio = 0.10
-    xMinTight = xMinBase + xRange * tightenRatio
-    xMaxTight = xMaxBase - xRange * tightenRatio
-    yLowerTight = y_lower.multiply(1 + tightenRatio)
+    region_a = in_box.And(cie_y.gt(y_lower.multiply(tighten_factor)))
+    region_b_buffer = (in_box
+                       .And(cie_y.gt(y_lower.multiply(relax_factor)))
+                       .And(region_a.Not()))
 
-    relaxRatio = 0.15
-    xMinRelax = xMinBase - xRange * relaxRatio
-    xMaxRelax = xMaxBase + xRange * relaxRatio
-    yLowerRelax = y_lower.multiply(1 - relaxRatio)
+    # ---- 3. 生理-水文双约束 ----
+    physio_ok = ndvi.gt(ndvi_min).And(ndvi.lt(ndvi_max))
+    hydro_ok = ndwi.gt(ndwi_min).And(ndwi.lt(ndwi_max))
+    both_ok = idx_valid.gt(0).And(physio_ok).And(hydro_ok)
 
-    # Region A: 内边界 → 高置信水稻候选
-    regionA = (cie_x.gte(xMinTight)
-               .And(cie_x.lte(xMaxTight))
-               .And(cie_y.gte(yLowerTight)))
+    # ---- 4. 三类伪标签 ----
+    tri_mask = ee.Image(0).byte().rename('TriMask_RVW')
 
-    # Region B: 外边界 → 中间缓冲带
-    regionB = (cie_x.gte(xMinRelax)
-               .And(cie_x.lte(xMaxRelax))
-               .And(cie_y.gte(yLowerRelax))
-               .And(regionA.Not()))
+    if allow_region_b_upgrade:
+        rice_mask = region_a.And(both_ok).Or(region_b_buffer.And(both_ok))
+        uncertain_mask = region_a.And(both_ok.Not()).Or(region_b_buffer.And(both_ok.Not()))
+    else:
+        rice_mask = region_a.And(both_ok)
+        uncertain_mask = region_a.And(both_ok.Not()).Or(region_b_buffer)
 
-    # ---- 3.3 生理-水文约束 ----
-    physioConstraint = ndvi.gt(0.00).And(ndvi.lt(0.40))
-    hydroConstraint = ndwi.gt(-0.38).And(ndwi.lt(-0.05))
-    bothConstraints = physioConstraint.And(hydroConstraint)
-    singleConstraint = physioConstraint.Or(hydroConstraint)
+    tri_mask = tri_mask.where(rice_mask, 1).where(uncertain_mask, 2)
 
-    # ---- 3.4 三类伪标签 ----
-    triMask = ee.Image(0).byte().rename('TriMask_RVW')
-
-    # 水稻: A区双约束 或 B区双约束
-    riceMask = regionA.And(bothConstraints).Or(regionB.And(bothConstraints))
-
-    # 不确定: A区未全满足 或 B区部分满足
-    uncertainMask = (regionA.And(bothConstraints.Not())
-                     .Or(regionB.And(singleConstraint).And(bothConstraints.Not())))
-
-    triMask = triMask.where(riceMask, 1).where(uncertainMask, 2)
-
-    logger.info("TriMask-RVW pseudo-label generated")
-    return triMask
+    logger.info("TriMask-RVW (APD-DL v2.2) pseudo-label generated")
+    return tri_mask
 
 
 def _compute_pseudo_label_stats(

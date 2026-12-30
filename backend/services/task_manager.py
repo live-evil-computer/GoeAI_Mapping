@@ -339,7 +339,7 @@ class TaskManager:
             self._cleanup_completed()
 
     def submit_training(self, task_id: str, train_config: Dict):
-        """提交模型训练任务到线程池"""
+        """提交 APD-DL v2.2 (SE-V1) 模型自训练任务到线程池"""
         task = self._tasks.get(task_id)
         if not task:
             logger.error(f"submit_training: task {task_id} not found")
@@ -347,8 +347,7 @@ class TaskManager:
 
         def _do_training():
             try:
-                from training.trainer import run_apudl_pipeline
-                from training.dataset import scan_dataset_patches, split_patches
+                from training.trainer import run_apd_dl_pipeline, TrainingCancelledError
 
                 dataset_name = train_config['dataset_name']
                 training_base_dir = train_config.get(
@@ -371,46 +370,39 @@ class TaskManager:
                 def progress_cb(current, total, message=''):
                     self.update_progress(task_id, current, total, message)
 
-                # 扫描数据
-                progress_cb(1, 100, '扫描数据集...')
-                img_paths, lbl_paths = scan_dataset_patches(
-                    dataset_name, training_base_dir
-                )
+                def cancel_check() -> bool:
+                    return bool(task.cancelled)
 
-                if len(img_paths) == 0:
-                    raise RuntimeError(f"数据集 {dataset_name} 没有有效的 patch 文件")
+                progress_cb(1, 100, f'初始化 APD-DL v2.2 (SE-V1) 引擎: {dataset_name}...')
 
-                # 划分 train/val
-                splits = split_patches(
-                    img_paths, lbl_paths,
-                    val_ratio=train_config.get('val_ratio', 0.2)
-                )
-
-                train_img, train_lbl = splits['train']
-                val_img, val_lbl = splits['val']
-                test_img, test_lbl = splits['test']
-
-                progress_cb(2, 100, f'开始训练: {len(train_img)} train, {len(val_img)} val')
-
-                # 运行 AP-UDL 管道
-                result = run_apudl_pipeline(
-                    train_img_paths=train_img,
-                    train_lbl_paths=train_lbl,
-                    val_img_paths=val_img,
-                    val_lbl_paths=val_lbl,
-                    test_img_paths=test_img,
-                    test_gt_paths=test_lbl,
+                result = run_apd_dl_pipeline(
                     dataset_name=dataset_name,
                     training_base_dir=training_base_dir,
                     weights_dir=weights_dir,
                     arch=train_config.get('arch', 'unet'),
                     mode=train_config.get('mode', 'scratch'),
                     base_weight=train_config.get('base_weight'),
-                    rounds=train_config.get('rounds', 1),
-                    epochs_per_round=train_config.get('epochs', 7),
+                    rounds=train_config.get('rounds', 11),
+                    epochs_per_round=train_config.get('epochs', 9),
+                    final_epochs=train_config.get('final_epochs', 32),
                     batch_size=train_config.get('batch_size', 15),
                     lr=train_config.get('lr', 1e-4),
+                    lr_schedule=train_config.get('lr_schedule', 'cosine'),
+                    loss_mode=train_config.get('loss_mode', 'paper'),
+                    refiner_mode=train_config.get('refiner_mode', 'paper'),
+                    pool_mode=train_config.get('pool_mode', 'candidate_topk'),
+                    tau_high=train_config.get('tau_high', 0.90),
+                    tau_low=train_config.get('tau_low', 0.10),
+                    top_k_pos=train_config.get('top_k_pos', 0.015),
+                    top_k_neg=train_config.get('top_k_neg', 0.020),
+                    quantile_pool=train_config.get('quantile_pool', 'train'),
+                    untilt=train_config.get('untilt', True),
+                    stability_enabled=train_config.get('stability_enabled', False),
+                    prob_space=train_config.get('prob_space', 'q'),
+                    final_threshold=train_config.get('final_threshold', '0.5'),
+                    model_builder=train_config.get('model_builder'),
                     progress_callback=progress_cb,
+                    cancel_check=cancel_check,
                 )
 
                 with self._lock:
@@ -419,10 +411,19 @@ class TaskManager:
                     task.result = result
                     task.status = 'completed'
                     task.progress = 1.0
-                    task.progress_message = f'训练完成: F1={result["final_metrics"]["f1"]:.4f}'
+                    task.progress_message = (
+                        f'训练完成 ({result["prob_space"]}@{result["final_threshold"]:.4f}): '
+                        f'F1={result["final_metrics"]["f1"]:.4f}'
+                    )
                     task.completed_at = time.time()
-                logger.info(f"Training task {task_id} completed: {result['final_metrics']}")
+                logger.info(f"APD-DL v2.2 training task {task_id} completed: {result['final_metrics']}")
 
+            except TrainingCancelledError:
+                logger.info(f"Training task {task_id} cancelled gracefully")
+                with self._lock:
+                    task.status = 'cancelled'
+                    task.progress_message = '已取消'
+                    task.completed_at = time.time()
             except Exception as e:
                 logger.error(f"Training task {task_id} failed: {e}", exc_info=True)
                 with self._lock:

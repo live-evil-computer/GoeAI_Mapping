@@ -868,17 +868,31 @@ async def api_training_delete_dataset(dataset_name: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-# ==================== 训练模型 API (v2.3) ====================
+# ==================== 训练模型 API (APD-DL v2.2 · SE-V1) ====================
 
 class TrainingStartRequest(BaseModel):
-    dataset_name: str = Field(..., description="训练数据集名称")
-    arch: str = Field('unet', description="模型架构")
-    mode: str = Field('scratch', description="训练模式: scratch|finetune")
+    dataset_name: str = Field(..., description="训练数据集名称 (SE-V1 64波段)")
+    arch: str = Field('unet', description="模型架构: unet | deeplabv3")
+    mode: str = Field('scratch', description="训练模式: scratch | finetune")
     base_weight: Optional[str] = Field(None, description="fine-tune 的基础权重文件路径")
-    rounds: int = Field(1, description="AP-UDL 轮数", ge=1, le=10)
-    epochs: int = Field(7, description="每轮 Epoch 数", ge=1, le=100)
+    rounds: int = Field(11, description="APD-DL 总轮数 (如 11=10轮PGPLR迭代+1轮重训; 1=单轮不更新)", ge=1, le=20)
+    epochs: int = Field(9, description="迭代轮每轮 Epoch 数", ge=1, le=100)
+    final_epochs: int = Field(32, description="末轮重训 Epoch 数 (rounds>1 时生效)", ge=1, le=200)
     batch_size: int = Field(15, description="Batch Size", ge=1, le=64)
     lr: float = Field(1e-4, description="学习率", ge=1e-6, le=1e-2)
+    lr_schedule: str = Field('cosine', description="学习率调度: cosine | none")
+    loss_mode: str = Field('paper', description="损失权重模式: paper (sqrt比例) | unweighted | legacy")
+    refiner_mode: str = Field('paper', description="PGPLR 模式: paper | legacy | adaptive | threshold")
+    pool_mode: str = Field('candidate_topk', description="PGPLR 分位池策略: candidate_topk | global_lock")
+    tau_high: float = Field(0.90, description="升级概率阈值 tau_high", ge=0.5, le=0.99)
+    tau_low: float = Field(0.10, description="降级概率阈值 tau_low", ge=0.01, le=0.5)
+    top_k_pos: float = Field(0.015, description="候选池每轮最高升级比例 Top-k+", gt=0.0, le=0.5)
+    top_k_neg: float = Field(0.020, description="候选池每轮最高降级比例 Top-k-", gt=0.0, le=0.5)
+    quantile_pool: str = Field('train', description="分位统计池隔离范围: train | train_val | all")
+    untilt: bool = Field(True, description="是否启用 WBCE logit q 空间反解校准")
+    stability_enabled: bool = Field(False, description="是否启用末 K 个 Epoch 时序稳定性门控")
+    prob_space: str = Field('q', description="评估概率空间: q (校准后) | p (原始)")
+    final_threshold: str = Field('0.5', description="最终二值化阈值策略: '0.5' | 'li'")
 
 
 @app.get("/api/training/models")
@@ -919,7 +933,7 @@ async def api_training_start(request: TrainingStartRequest, http_req: Request):
 
     task_id = task_manager.create_task(
         task_type='training',
-        description=f"训练 {request.dataset_name} ({request.mode}, R{request.rounds})",
+        description=f"APD-DL v2.2 训练 {request.dataset_name} (SE-V1, R{request.rounds}, {request.pool_mode})",
         timeout_seconds=7200,  # 模型训练最长2小时
         owner=http_req.state.username,
     )
@@ -931,8 +945,22 @@ async def api_training_start(request: TrainingStartRequest, http_req: Request):
         'base_weight': request.base_weight,
         'rounds': request.rounds,
         'epochs': request.epochs,
+        'final_epochs': request.final_epochs,
         'batch_size': request.batch_size,
         'lr': request.lr,
+        'lr_schedule': request.lr_schedule,
+        'loss_mode': request.loss_mode,
+        'refiner_mode': request.refiner_mode,
+        'pool_mode': request.pool_mode,
+        'tau_high': request.tau_high,
+        'tau_low': request.tau_low,
+        'top_k_pos': request.top_k_pos,
+        'top_k_neg': request.top_k_neg,
+        'quantile_pool': request.quantile_pool,
+        'untilt': request.untilt,
+        'stability_enabled': request.stability_enabled,
+        'prob_space': request.prob_space,
+        'final_threshold': request.final_threshold,
     }
     task_manager.submit_training(task_id, train_config)
 
@@ -940,10 +968,9 @@ async def api_training_start(request: TrainingStartRequest, http_req: Request):
 
 
 @app.post("/api/training/cancel/{task_id}")
-async def api_training_cancel(task_id: str):
+async def api_training_cancel(task_id: str, http_req: Request):
     """取消训练任务"""
-    from services.task_manager import task_manager
-    success = task_manager.delete_task(task_id)
+    success = task_manager.cancel_task(task_id, owner=http_req.state.username)
     if not success:
         raise HTTPException(status_code=400, detail="任务不存在或无法取消")
     return {"status": "success", "message": "任务已取消"}

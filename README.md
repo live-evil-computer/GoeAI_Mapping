@@ -18,7 +18,7 @@
 - **实时阈值调整**：预测完成后拖动概率阈值，服务端基于缓存的概率图重新分类，无需重新推理
 - **结果持久化**：分类结果可保存为 GeoTIFF 并登记到历史记录，支持回看、重命名、下载
 - **登录认证与数据隔离**：HttpOnly Cookie 会话；任务与历史记录按用户隔离
-- **训练模块（可选）**：TriMask-RVW 伪标签 + AP-UDL 多轮自训练（实验性功能，预测演示不依赖）
+- **训练模块（APD-DL v2.2 · SE-V1）**：TriMask-RVW 先验伪标签（论文 3.1.1 口径） + 候选池 Top-k% 节流 PGPLR 渐进精化 + 校准 $q$ 空间严格无 GT 闭环自训练（含 Cosine LR、分位池隔离、末 K 轮时序稳定性门控与无监督 Li 最小交叉熵阈值）
 
 ---
 
@@ -80,9 +80,12 @@ GeoAI_rice_mapping/
 │   ├── main.py                  # FastAPI 入口：路由、认证中间件、任务编排
 │   ├── requirements.txt         # 依赖（版本已锁定）
 │   ├── .env.example             # 环境变量模板（复制为 .env 使用）
-│   ├── model/                   # 网络结构（unet / deeplabv3plus）、推理、权重注册表
+│   ├── configs/                 # APD-DL v2.2 SE-V1 标准配置 (candidate_topk / legacy_compat)
+│   ├── model/                   # 网络结构（unet / UNetV22 / deeplabv3plus）、q 空间校准推理、权重注册表
+│   ├── scripts/                 # CLI 工具（train_apd_dl / make_labels / make_patches / make_maps）
 │   ├── services/                # GEE 数据、预测、缓存、任务队列、存储、认证服务
-│   ├── training/                # 训练模块（伪标签、数据准备、训练器）
+│   ├── tests/                   # 无需 GPU/深度学习的纯逻辑单元与闭环端到端测试
+│   ├── training/                # APD-DL v2.2 闭环自训练核心（TriMask-RVW / PGPLR / IterativeEngine）
 │   ├── training_data/           # 训练数据清单 (datasets.json)
 │   ├── weights/                 # [不入库] 模型权重，按架构分目录
 │   ├── cache/                   # [不入库] patch 缓存

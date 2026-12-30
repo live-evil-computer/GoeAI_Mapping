@@ -645,15 +645,35 @@ async function startTraining() {
     document.getElementById('trainingProgressFill').style.width = '0%';
     document.getElementById('trainingProgressText').textContent = '提交训练任务...';
 
+    const poolChoice = document.getElementById('trainPoolMode')?.value || 'candidate_topk';
+    const refinerMode = poolChoice === 'legacy' ? 'legacy' : 'paper';
+    const poolMode = poolChoice === 'global_lock' ? 'global_lock' : 'candidate_topk';
+    const quantilePool = poolChoice === 'global_lock' ? 'all' : 'train';
+
+    const evalProto = document.getElementById('trainEvalProtocol')?.value || 'q_0.5';
+    const probSpace = evalProto.startsWith('p_') ? 'p' : 'q';
+    const finalThr = evalProto.endsWith('_li') ? 'li' : '0.5';
+    const stabilityEnabled = (document.getElementById('trainStability')?.value === 'true');
+
     const payload = {
         dataset_name: datasetName,
         arch: document.getElementById('trainArchSelect').value,
         mode: mode,
         base_weight: baseWeight || null,
-        rounds: parseInt(document.getElementById('trainRounds').value) || 1,
-        epochs: parseInt(document.getElementById('trainEpochs').value) || 7,
+        rounds: parseInt(document.getElementById('trainRounds').value) || 11,
+        epochs: parseInt(document.getElementById('trainEpochs').value) || 9,
+        final_epochs: parseInt(document.getElementById('trainFinalEpochs')?.value) || 32,
         batch_size: parseInt(document.getElementById('trainBatchSize').value) || 15,
         lr: parseFloat(document.getElementById('trainLr').value) || 0.0001,
+        lr_schedule: document.getElementById('trainLrSchedule')?.value || 'cosine',
+        loss_mode: 'paper',
+        refiner_mode: refinerMode,
+        pool_mode: poolMode,
+        quantile_pool: quantilePool,
+        untilt: true,
+        stability_enabled: stabilityEnabled,
+        prob_space: probSpace,
+        final_threshold: finalThr,
     };
 
     try {
@@ -688,20 +708,32 @@ onTaskCompleted = function(task) {
         document.getElementById('trainingProgressText').style.color = '#2e7d32';
 
         const m = r.final_metrics || {};
+        const fw = r.final_weights || {};
+        const diff = r.last_pgplr_diff || {};
+        const spaceInfo = `${r.prob_space || 'q'}@${typeof r.final_threshold === 'number' ? r.final_threshold.toFixed(4) : '0.5000'}`;
+        const weightInfo = (fw.w_R !== undefined && fw.w_N !== undefined)
+            ? `${fw.w_R.toFixed(3)}/${fw.w_N.toFixed(3)}`
+            : '-';
+        const diffInfo = (diff.change_ratio !== undefined)
+            ? `${(diff.change_ratio * 100).toFixed(2)}%`
+            : '-';
         document.getElementById('trainingMetrics').innerHTML = `
             <div class="training-metrics-grid">
                 <div class="metric-item"><span class="metric-label">Precision</span><span class="metric-value">${(m.precision || 0).toFixed(4)}</span></div>
                 <div class="metric-item"><span class="metric-label">Recall</span><span class="metric-value">${(m.recall || 0).toFixed(4)}</span></div>
-                <div class="metric-item"><span class="metric-label">F1-Score</span><span class="metric-value">${(m.f1 || 0).toFixed(4)}</span></div>
-                <div class="metric-item"><span class="metric-label">Best Model</span><span class="metric-value" style="font-size:10px;">${r.best_model_path ? r.best_model_path.split(/[/\\]/).pop() : '-'}</span></div>
-                <div class="metric-item"><span class="metric-label">Rounds</span><span class="metric-value">${r.rounds || '-'}</span></div>
-                <div class="metric-item"><span class="metric-label">Epochs/Round</span><span class="metric-value">${r.epochs_per_round || '-'}</span></div>
+                <div class="metric-item"><span class="metric-label">F1 (${m.source || 'eval'})</span><span class="metric-value">${(m.f1 || 0).toFixed(4)}</span></div>
+                <div class="metric-item"><span class="metric-label">OA / IoU</span><span class="metric-value">${(m.oa || 0).toFixed(3)} / ${(m.iou || m.ioa || 0).toFixed(3)}</span></div>
+                <div class="metric-item"><span class="metric-label">空间 &amp; 阈值</span><span class="metric-value">${spaceInfo}</span></div>
+                <div class="metric-item"><span class="metric-label">w_R / w_N</span><span class="metric-value">${weightInfo}</span></div>
+                <div class="metric-item"><span class="metric-label">末轮变化率</span><span class="metric-value">${diffInfo}</span></div>
+                <div class="metric-item"><span class="metric-label">导出权重</span><span class="metric-value" style="font-size:10px;">${r.best_model_path ? r.best_model_path.split(/[/\\]/).pop() : '-'}</span></div>
             </div>`;
 
         setStatus('success', `训练完成: F1=${(m.f1 || 0).toFixed(4)}`);
         document.getElementById('startTrainingBtn').disabled = false;
         document.getElementById('actionHint').textContent = `训练完成: ${r.best_model_path || ''}`;
         document.getElementById('actionHint').style.color = '#2e7d32';
+        loadBaseWeights();
     }
     origOnTaskCompleted(task);
 };

@@ -66,10 +66,10 @@ def scan_architectures() -> List[Dict]:
 
         arch_name = entry
 
-        # 收集该架构下所有 .pth 文件
+        # 收集该架构下所有 .pth / .pt 文件
         weights = []
         for f in sorted(os.listdir(arch_dir)):
-            if f.endswith('.pth'):
+            if f.endswith('.pth') or f.endswith('.pt'):
                 fpath = os.path.join(arch_dir, f)
                 size_mb = round(os.path.getsize(fpath) / (1024 * 1024), 1)
                 weights.append({

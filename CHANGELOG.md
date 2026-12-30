@@ -2,6 +2,16 @@
 
 本项目遵循语义化版本思路，按发布节点记录主要变更。最新版本在最上方。
 
+## V3.0 (2026-12-30)
+
+### 升级 (APD-DL v2.2 · SE-V1)
+- 训练核心全面升级至 **APD-DL v2.2** 架构，模态保持 **Satellite Embedding V1 (SE-V1, 64波段)**
+- **TriMask-RVW 先验决策树对齐论文 3.1.1**：统一 GEE 端与本地 NumPy 端实现（`0.235 < x < 0.346`, `y < 0.50`, 仅对 `y_lower` 做 5% 收紧 / 10% 放宽，双约束 `NDVI ∈ (0.05, 0.40)`、`NDWI ∈ (-0.30, -0.10)`）
+- **PGPLR 候选池 Top-k% 节流与严格分位池隔离**：默认 `pool_mode="candidate_topk"` + `quantile_pool="train"`，彻底解决分位倒挂与测试集分布泄漏；保留修复自动解锁的 `global_lock` 模式及末 K 轮时序稳定性门控（`TemporalAccumulator`）
+- **统一校准 $q$ 空间闭环与 Cosine LR**：WBCE 平方根比例权重 + logit 空间精确反解 $z_q = z - \ln(w_R / w_N)$ + 轮内余弦退火学习率 + 无监督 Li 最小交叉熵阈值
+- **数据清洗与双向推理兼容**：新增波段级有限中位数清洗 `sanitize_image` 及统一 `PatchStore`（同时支持 `.npz` 与 Web GeoTIFF 数据集）；滑动窗口推理自动识别旧版双通道权重（`unet64_V3_round7.pth`）与新版 APD-DL v2.2 单通道校准权重
+- 新增 SE-V1 标准配置（`backend/configs/`）、CLI 脚本（`backend/scripts/`）及无 GPU / 无深度学习执行的纯逻辑测试套件（`backend/tests/test_apd_dl_sev1.py`）
+
 ## V2.6 (2026-12-28)
 
 ### 新增

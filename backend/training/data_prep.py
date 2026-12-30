@@ -1,21 +1,16 @@
 """
-训练数据预处理模块
-从 GEE 下载 Embedding + TriMask-RVW 伪标签 → 切成 256×256 patch → 存储
+训练数据预处理模块 (APD-DL v2.2 · SE-V1 64波段)
+从 GEE 下载 Satellite Embedding V1 (SE-V1) + TriMask-RVW 先验伪标签 → 256×256 切块 + sanitize_image 清洗 → 存储
 
 光学影像（Sentinel-2/Landsat/HLSS30）仅用于 TriMask-RVW 伪标签生成，不存储到本地。
 
-存储目录结构 (与 py_code.txt 一致):
+存储目录结构:
   training_data/
     datasets.json                         # 中心元数据注册表
-    {name}_image_patches/                 # 训练影像 (Satellite Embedding V1)
-      image_0000.npy   # (64, 256, 256) float32
-      image_0001.npy
-      ...
-    {name}_label_patches/                 # 初始伪标签 (TriMask-RVW, 0/1/2)
-      label_0000.npy   # (256, 256) uint8
-      label_0001.npy
-      ...
-    {name}_label_pseudo/                  # 训练过程中更新的伪标签 (后续创建)
+    {name}_npz/                           # APD-DL v2.2 高速 PatchStore 容器 (img/label/gt/row/col)
+    {name}_image_patches/                 # 训练影像 GeoTIFF (Satellite Embedding V1, 64×256×256)
+    {name}_label_patches/                 # 初始伪标签 GeoTIFF (TriMask-RVW, 0/1/2)
+    {name}_label_pseudo/                  # PGPLR 迭代更新后的最新伪标签 GeoTIFF
 """
 import os
 import io
@@ -31,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import ee
 
 from model.config import InferenceConfig
+from training.dataset import sanitize_image
 from services.gee_training import (
     _load_optical_collection,
     _compute_vegetation_indices,
@@ -76,56 +72,60 @@ def list_datasets() -> List[Dict]:
     # 1. 清理已删除的 dataset（注册表有记录但磁盘目录已不存在）
     for name in list(all_data.keys()):
         img_dir = os.path.join(TRAINING_DATA_DIR, f'{name}_image_patches')
-        if not os.path.exists(img_dir):
+        npz_dir = os.path.join(TRAINING_DATA_DIR, f'{name}_npz')
+        if not os.path.exists(img_dir) and not os.path.exists(npz_dir):
             del all_data[name]
             changed = True
             logger.info(f"Removed stale dataset from registry: {name} (directory not found)")
 
-    # 2. 扫描磁盘上的 *_image_patches 目录，自动注册未记录的 dataset
+    # 2. 扫描磁盘上的 *_image_patches 或 *_npz 目录，自动注册未记录的 dataset
     if os.path.exists(TRAINING_DATA_DIR):
         for entry in os.listdir(TRAINING_DATA_DIR):
-            if entry.endswith('_image_patches'):
-                name = entry.replace('_image_patches', '')
+            if entry.endswith('_image_patches') or entry.endswith('_npz'):
+                name = entry[:-len('_image_patches')] if entry.endswith('_image_patches') else entry[:-len('_npz')]
                 if name not in all_data:
-                    img_dir = os.path.join(TRAINING_DATA_DIR, entry)
-                    tif_files = [f for f in os.listdir(img_dir)
-                                 if f.endswith('.tif') or f.endswith('.npy')]
+                    scan_dir = os.path.join(TRAINING_DATA_DIR, entry)
+                    patch_files = [f for f in os.listdir(scan_dir)
+                                   if f.endswith(('.tif', '.npy', '.npz'))]
                     all_data[name] = {
                         'year': 0,
                         'sources': [],
                         'training_image': 'EMBEDDING_V1',
+                        'modality': 'sev1',
                         'date_start': '',
                         'date_end': '',
-                        'num_patches': len(tif_files),
+                        'num_patches': len(patch_files),
                         'file_size_mb': 0,
                         'created_at': time.strftime('%Y-%m-%d %H:%M:%S'),
                     }
                     changed = True
-                    logger.info(f"Auto-registered dataset from disk: {name} ({len(tif_files)} patches)")
+                    logger.info(f"Auto-registered dataset from disk: {name} ({len(patch_files)} patches)")
     if changed:
         _save_datasets_json(all_data)
 
     datasets = []
     for name, meta in all_data.items():
         img_dir = os.path.join(TRAINING_DATA_DIR, f'{name}_image_patches')
+        npz_dir = os.path.join(TRAINING_DATA_DIR, f'{name}_npz')
         image_count = 0
         if os.path.exists(img_dir):
             image_count = len([f for f in os.listdir(img_dir)
                               if f.startswith('image_') and (f.endswith('.tif') or f.endswith('.npy'))])
+        elif os.path.exists(npz_dir):
+            image_count = len([f for f in os.listdir(npz_dir) if f.endswith('.npz')])
         datasets.append({'name': name, 'num_patches': image_count, **meta})
     return sorted(datasets, key=lambda d: d.get('created_at', ''), reverse=True)
 
 
 def delete_dataset(dataset_name: str) -> bool:
-    """删除训练数据集 (三目录 + 元数据)"""
+    """删除训练数据集 (所有关联目录 + 元数据)"""
     import shutil
 
     all_data = _load_datasets_json()
     if dataset_name not in all_data:
         return False
 
-    # 删除三个目录
-    for suffix in ['_image_patches', '_label_patches', '_label_pseudo']:
+    for suffix in ['_image_patches', '_label_patches', '_label_pseudo', '_gt_patches', '_npz']:
         dir_path = os.path.join(TRAINING_DATA_DIR, f'{dataset_name}{suffix}')
         if os.path.exists(dir_path):
             shutil.rmtree(dir_path)
@@ -224,7 +224,7 @@ def prepare_training_data(
     # 不使用 download_region_raw 下载完整区域（computePixels 对大区域不可靠）
     # 改为逐 256×256 patch 下载，与预测模式使用完全一致的方式
 
-    if training_image_source == 'EMBEDDING_V1':
+    if training_image_source in ('EMBEDDING_V1', 'SEV1', 'sev1'):
         band_names = InferenceConfig.BAND_NAMES
         collection = ee.ImageCollection(InferenceConfig.EMBEDDING_COLLECTION)
         training_image = (collection
@@ -232,13 +232,15 @@ def prepare_training_data(
                           .mosaic()
                           .select(band_names))
     else:
-        raise ValueError(f"Unknown training image source: {training_image_source}")
+        raise ValueError(f"Unknown training image source: {training_image_source} (only SE-V1 EMBEDDING_V1 supported)")
 
     # 确保输出目录存在
     img_patches_dir = os.path.join(TRAINING_DATA_DIR, f'{dataset_name}_image_patches')
     lbl_patches_dir = os.path.join(TRAINING_DATA_DIR, f'{dataset_name}_label_patches')
+    npz_patches_dir = os.path.join(TRAINING_DATA_DIR, f'{dataset_name}_npz')
     os.makedirs(img_patches_dir, exist_ok=True)
     os.makedirs(lbl_patches_dir, exist_ok=True)
+    os.makedirs(npz_patches_dir, exist_ok=True)
 
     # 预扫描 label 找出所有有效 patch 位置（跳过 label 含 255 的）
     patch_positions = []
@@ -318,20 +320,31 @@ def prepare_training_data(
 
             lbl_patch = label_array[row_off:row_off+PATCH_SIZE, col_off:col_off+PATCH_SIZE]
 
-            if np.any(np.isnan(emb_patch)):
+            # APD-DL v2.2: 先对全部非有限像素做波段级中位数清洗，若清洗后全为 0 则丢弃
+            if not np.isfinite(emb_patch).any():
                 nan_skip += 1
                 continue
-            if np.all(emb_patch == 0):
+            emb_clean = sanitize_image(emb_patch)
+            if not np.any(emb_clean != 0):
                 zero_skip += 1
                 continue
 
             img_path = os.path.join(img_patches_dir, f'image_{patch_id:04d}.tif')
             lbl_path = os.path.join(lbl_patches_dir, f'label_{patch_id:04d}.tif')
-            _save_geotiff(img_path, emb_patch.astype(np.float32),
+            npz_path = os.path.join(npz_patches_dir, f'{dataset_name}_sev1_r{row_off:04d}_c{col_off:04d}.npz')
+            _save_geotiff(img_path, emb_clean,
                           patch_west, patch_north, pixel_deg, PATCH_SIZE)
             _save_geotiff(lbl_path, lbl_patch.astype(np.uint8),
                           patch_west, patch_north, pixel_deg, PATCH_SIZE)
-            total_size_bytes += os.path.getsize(img_path) + os.path.getsize(lbl_path)
+            np.savez_compressed(
+                npz_path,
+                img=emb_clean,
+                label=lbl_patch.astype(np.uint8),
+                gt=np.full(lbl_patch.shape, 255, dtype=np.uint8),
+                row=np.int32(row_off),
+                col=np.int32(col_off),
+            )
+            total_size_bytes += os.path.getsize(img_path) + os.path.getsize(lbl_path) + os.path.getsize(npz_path)
             patch_id += 1
 
         except Exception as e:
@@ -350,6 +363,8 @@ def prepare_training_data(
         'year': year,
         'sources': sources,
         'training_image': training_image_source,
+        'modality': 'sev1',
+        'in_channels': 64,
         'date_start': date_start,
         'date_end': date_end,
         'bounds': bounds,

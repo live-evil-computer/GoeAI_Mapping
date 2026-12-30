@@ -62,8 +62,8 @@
             <button id="leftPanelToggle" class="icon-btn"><svg class="svg-icon"><use href="#ic-menu"/></svg></button>
             <span class="logo-icon"><svg class="svg-icon"><use href="#ic-cpu"/></svg></span>
             <div class="title-block">
-                <h1>训练模式</h1>
-                <p>TriMask-RVW 伪标签 · AP-UDL 多轮自训练</p>
+                <h1>训练模式 · APD-DL v2.2</h1>
+                <p>TriMask-RVW 先验伪标签 · PGPLR 渐进精化 · SE-V1 闭环自训练</p>
             </div>
         </div>
         <div class="top-bar-right">
@@ -136,9 +136,9 @@
                     </div>
                 </div>
                 <div class="form-group">
-                    <label>训练影像</label>
+                    <label>训练影像模态 (SE-V1)</label>
                     <select id="trainingImageSelect" class="form-select">
-                        <option value="EMBEDDING_V1" selected>Satellite Embedding V1 (64波段)</option>
+                        <option value="EMBEDDING_V1" selected>Satellite Embedding V1 (SE-V1 · 64波段)</option>
                     </select>
                 </div>
                 <div class="form-group" id="nameGroup" style="display:none;">
@@ -170,7 +170,7 @@
         <div class="panel-section" data-section="training">
             <div class="section-header">
                 <span class="section-icon"><svg class="svg-icon"><use href="#ic-cpu"/></svg></span>
-                <span class="section-title">模型训练</span>
+                <span class="section-title">APD-DL v2.2 自训练 (SE-V1)</span>
                 <span class="section-toggle">▼</span>
             </div>
             <div class="section-body">
@@ -183,14 +183,15 @@
                 <div class="form-group">
                     <label>模型架构</label>
                     <select id="trainArchSelect" class="form-select">
-                        <option value="unet">UNet (64→2)</option>
+                        <option value="unet">UNet v2.2 (SE-V1 64→1 · q-Space)</option>
+                        <option value="deeplabv3">DeepLabV3+ (SE-V1 64→1 · q-Space)</option>
                     </select>
                 </div>
                 <div class="form-group">
                     <label>训练模式</label>
                     <select id="trainModeSelect" class="form-select">
-                        <option value="scratch">从头训练 (From Scratch)</option>
-                        <option value="finetune">微调 (Fine-Tune)</option>
+                        <option value="scratch">严格无 GT 从零闭环 (From Scratch)</option>
+                        <option value="finetune">预训练权重微调 (Fine-Tune)</option>
                     </select>
                 </div>
                 <div class="form-group" id="baseWeightGroup" style="display:none;">
@@ -200,11 +201,15 @@
                     </select>
                 </div>
                 <div class="form-group row">
-                    <div class="half"><label>轮数 (Rounds)</label>
-                        <input type="number" id="trainRounds" class="form-select" value="1" min="1" max="10" />
+                    <div class="half"><label>总轮数 (Rounds)</label>
+                        <input type="number" id="trainRounds" class="form-select" value="11" min="1" max="20" title="11 = 10轮 PGPLR 迭代 + 第11轮重训" />
                     </div>
-                    <div class="half"><label>每轮 Epoch</label>
-                        <input type="number" id="trainEpochs" class="form-select" value="7" min="1" max="100" />
+                    <div class="half"><label>迭代 / 重训 Epoch</label>
+                        <div class="date-row">
+                            <input type="number" id="trainEpochs" class="form-select" value="9" min="1" max="100" title="迭代轮每轮 Epoch" />
+                            <span>/</span>
+                            <input type="number" id="trainFinalEpochs" class="form-select" value="32" min="1" max="200" title="末轮重训 Final Epoch" />
+                        </div>
                     </div>
                 </div>
                 <div class="form-group row">
@@ -215,8 +220,38 @@
                         <input type="text" id="trainLr" class="form-select" value="0.0001" />
                     </div>
                 </div>
+                <div class="form-group row">
+                    <div class="half"><label>LR 调度</label>
+                        <select id="trainLrSchedule" class="form-select">
+                            <option value="cosine" selected>Cosine 余弦退火</option>
+                            <option value="none">Constant 固定</option>
+                        </select>
+                    </div>
+                    <div class="half"><label>PGPLR 精化策略</label>
+                        <select id="trainPoolMode" class="form-select">
+                            <option value="candidate_topk" selected>候选池 Top-k% (推荐)</option>
+                            <option value="global_lock">全局锁 Global Lock</option>
+                            <option value="legacy">旧版分块 Legacy</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-group row">
+                    <div class="half"><label>校准空间 &amp; 阈值</label>
+                        <select id="trainEvalProtocol" class="form-select">
+                            <option value="q_0.5" selected>校准 q 空间 @ 0.5</option>
+                            <option value="q_li">校准 q 空间 @ Li 阈值</option>
+                            <option value="p_li">原始 p 空间 @ Li 阈值</option>
+                        </select>
+                    </div>
+                    <div class="half"><label>时序稳定性门控</label>
+                        <select id="trainStability" class="form-select">
+                            <option value="false" selected>关闭 (默认)</option>
+                            <option value="true">开启 (Last-4 Std)</option>
+                        </select>
+                    </div>
+                </div>
                 <button id="startTrainingBtn" class="btn-primary" disabled>
-                    <svg class="svg-icon"><use href="#ic-play"/></svg> 开始训练
+                    <svg class="svg-icon"><use href="#ic-play"/></svg> 开始 APD-DL 自训练
                 </button>
                 <div id="trainingProgress" style="display:none;margin-top:8px;">
                     <div class="task-progress-bar"><div class="task-progress-fill" id="trainingProgressFill" style="width:0%"></div></div>
@@ -316,6 +351,6 @@
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
-    <script src="js/training.js?v=2"></script>
+    <script src="js/training.js?v=3"></script>
 </body>
 </html>

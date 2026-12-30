@@ -1,0 +1,65 @@
+{
+  "run_name": "sev1_legacy_k01_compat_s42",
+  "seed": 42,
+  "data": {
+    "patch_root": "training_data",
+    "local_cache_dir": null,
+    "modality": "sev1",
+    "regions": ["CA", "HLJ", "JPN", "KOR"],
+    "in_memory": true,
+    "test_ratio": 0.3,
+    "val_ratio": 0.3,
+    "split_seed": 42,
+    "split_file": null
+  },
+  "model": {
+    "name": "unet",
+    "params": {
+      "in_channels": 64,
+      "base_channels": 64,
+      "out_channels": 2
+    }
+  },
+  "train": {
+    "rounds": 11,
+    "epochs": 9,
+    "final_epochs": 32,
+    "batch_size": 15,
+    "lr": 1e-4,
+    "lr_schedule": "none",
+    "amp": false,
+    "shuffle_seed": 1234,
+    "fixed_epoch_shuffle": true,
+    "eval_every_n_epochs": 1,
+    "final_eval_every_n_epochs": 1,
+    "keep_round_models": false,
+    "save_best_epoch": false,
+    "select_final": "last",
+    "skip_final_round_refine": false
+  },
+  "loss": {
+    "mode": "paper"
+  },
+  "refiner": {
+    "mode": "paper",
+    "pool_mode": "global_lock",
+    "tau_high": 0.90,
+    "tau_low": 0.10,
+    "q_high": 0.90,
+    "q_low": 0.10,
+    "lock_confident": true,
+    "untilt": true,
+    "per_region": false,
+    "quantile_pool": "all"
+  },
+  "stopping": {
+    "enabled": false
+  },
+  "eval": {
+    "prob_space": "p",
+    "final_threshold": "li",
+    "report_both_spaces": true
+  },
+  "output_dir": "training_data/runs",
+  "local_work_dir": null
+}
